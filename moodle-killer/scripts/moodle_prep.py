@@ -68,6 +68,12 @@ RULES = [
 BUCKET_LABEL = {"NEW_ASSIGNMENT": "新作业", "DOWNLOAD": "新文件", "GRADE": "成绩",
                 "ANNOUNCEMENT": "公告", "NEW_ACTIVITY": "新活动", "UNCLASSIFIED": "待判断"}
 
+# 单个来源一轮最多逐条报几个文件。超过就把条目压成一行汇总。
+# 为什么要有这个（2026-10-06，独立评审提的「首扫爆量」）：云盘目录或资料夹第一次接上时
+# 可能一次几十个文件，逐条报会把 ≤5 行的推送契约直接冲垮。**文件照下，只是推送压成一行** ——
+# 沿用「新课首轮只报一行」的既有做法，绝不因为怕吵就不下载。
+BURST_LIMIT = 30
+
 # 活动类型的人话名（Moodle 的 /mod/<type>/ 直接用英文，报出来得翻一下）
 ACTIVITY_TYPE_CN = {
     "page": "网页", "book": "图书", "url": "链接", "label": "标签", "quiz": "测验",
@@ -275,10 +281,38 @@ def _apply_completion(scanner, scan_results, cfg):
             "failed": failed, "snapshots": snapshots, "aborted": aborted, "warnings": warnings}
 
 
+def source_label_of(detail):
+    """一条新文件属于哪个「来源」（资料夹 / 云盘链接 / 作业附件 / 平铺的单文件）。
+
+    只为了首轮爆量时能按来源压成一行汇总。返回空串 = 平铺的单个文件（不参与汇总）。
+    """
+    key = str((detail or {}).get("key") or "")
+    sub = str((detail or {}).get("sub") or "")
+    top = sub.split(os.sep)[0] if sub else ""
+    if key.startswith("folder:"):
+        return "资料夹 %s" % (top or "（未命名）")
+    if key.startswith("link:"):
+        return "链接 %s" % (top or "（未命名）")
+    if key.startswith("assign:"):
+        return "作业附件"
+    return ""
+
+
+def burst_sources(details, limit=BURST_LIMIT):
+    """哪些来源这一轮多到需要压成一行。返回 {来源名: 个数}。"""
+    counts = {}
+    for d in details or []:
+        s = source_label_of(d)
+        if s:
+            counts[s] = counts.get(s, 0) + 1
+    return {s: n for s, n in counts.items() if n > limit}
+
+
 def collect(scanner, courses, cfg, do_download=True):
     """返回 (items, unclassified, meta)。items 是 dict 列表。"""
     items, unclassified = [], []
-    scan_ok, scan_expect, notes = [], [], []
+    scan_ok, scan_expect, notes, warnings = [], [], [], []
+    versioned_saves = []
     notif_count = 0
 
     notifs = scanner.check_notifications() if scanner is not None else []
@@ -320,11 +354,33 @@ def collect(scanner, courses, cfg, do_download=True):
             notes.append("扫描失败 %s: %s" % (key, err))
             continue
         scan_ok.append(exp_lbl)
-        notes.extend(r.get("notes", []))
-        for fname in r.get("new_files", []):
+        # 单课里的「某个文件没下到」是逐文件警告：信号里本来就没把它算成已下载，
+        # 不该因此把整轮报告压掉（下一轮会自动重试那个文件）。
+        warnings.extend(r.get("notes", []))
+        details = r.get("new_files_detail") or []
+        if not isinstance(details, list):
+            details = []
+        burst = burst_sources(details)                 # 某个来源一次几十个 → 压成一行
+        summited = set()
+        for idx, fname in enumerate(r.get("new_files", [])):
             tail = "已下载" if do_download else "（试跑：未下载）"
+            raw = details[idx] if idx < len(details) else {}
+            detail = raw if isinstance(raw, dict) else {}
+            src = source_label_of(detail)
+            if src and src in burst:
+                # 同来源只在第一次出现时出一行汇总；文件本身已经全部下载好了
+                if src in summited:
+                    continue
+                summited.add(src)
+                items.append({"bucket": "DOWNLOAD",
+                              "text": "[新文件] %s: %s 本轮新增 %d 个文件%s" % (
+                                  name, src, burst[src], tail),
+                              "course": name, "title": src})
+                continue
+            where = detail.get("sub") or ""
+            shown = "%s（%s）" % (fname, where.split(os.sep)[0]) if where else fname
             items.append({"bucket": "DOWNLOAD",
-                          "text": "[新文件] %s: %s %s" % (name, fname, tail),
+                          "text": "[新文件] %s: %s %s" % (name, shown, tail),
                           "course": name, "title": fname})
         for iid, info in (r.get("new_activities") or {}).items():
             kind = ACTIVITY_TYPE_CN.get(info.get("type") or "", info.get("type") or "活动")
@@ -377,12 +433,20 @@ def collect(scanner, courses, cfg, do_download=True):
             notes.append("Teams 扫描失败 %s: %s" % (name, exc))
             continue
         scan_ok.append(name)
-        notes.extend(result["notes"])
+        # Teams 侧的逐文件问题（复制失败 / 本地已有不同内容）同样是警告，不是整轮失败
+        warnings.extend(result["notes"])
         for fname in result["new_files"]:
             tail = "已同步" if do_download else "（试跑：未同步）"
             items.append({"bucket": "DOWNLOAD",
                           "text": "[新文件] %s: %s %s" % (name, fname, tail),
                           "course": name, "title": fname})
+        # 本地被用户改过、来源又有新版 → 新版另存成带时间戳的文件（本地那份没动）
+        for fname in result.get("versioned") or []:
+            tail = "已同步（来源新版，你本地那份没动）" if do_download else "（试跑：未同步）"
+            items.append({"bucket": "DOWNLOAD",
+                          "text": "[新文件] %s: %s %s" % (name, fname, tail),
+                          "course": name, "title": fname})
+            versioned_saves.append("%s: %s" % (name, fname))
 
     # 勾 Done：只在真跑（do_download）时做——试跑绝不碰账号
     completion = {"enabled": False, "dry_run": True}
@@ -404,7 +468,8 @@ def collect(scanner, courses, cfg, do_download=True):
     meta = {
         "scanned": len(scan_ok), "expected": len(scan_expect),
         "missing": sorted(set(scan_expect) - set(scan_ok)),
-        "notifications": notif_count, "notes": notes,
+        "notifications": notif_count, "notes": notes, "warnings": warnings,
+        "versioned": versioned_saves,
         "source_label": source_label,
         "completion": completion,
     }
@@ -434,6 +499,55 @@ def select(items, mode, max_lines):
     return items[:max_lines] if max_lines else items, []
 
 
+# ── 逐文件警告：不压制投递，但必须原样透出 ────────────────────────────────
+def classify_warning(text):
+    """把一条逐文件警告归类。返回 (类别, 会不会自己好)。
+
+    注意：「本地改过、来源有新版」**不是**警告 —— 新版会另存成带时间戳的文件（见
+    config_store.versioned_path），本地那份不动，信号里正常报一行。
+    """
+    if text.startswith(teams_sync.COPY_FAILED_PREFIX) or text.startswith("下载失败"):
+        return "没取到", True
+    if text.startswith(teams_sync.BLOCKED_PREFIX):
+        return "目标位置写不进去", False
+    return "其它问题", False
+
+
+def warning_line(warnings, report_dir=None):
+    """一轮里所有逐文件问题的**一行**摘要（详情在 verify_report.txt）。
+
+    为什么不是「有几条就报几行」：推送契约是 ≤5 行，逐文件问题最多时能有几十条。
+    为什么不是沉默：静默 ≠ 没事 —— 用户必须知道「有文件没同步成功」。
+    """
+    if not warnings:
+        return ""
+    retry = blocked = other = 0
+    for w in warnings:
+        kind, will_retry = classify_warning(w)
+        if kind == "目标位置写不进去":
+            blocked += 1
+        elif will_retry:
+            retry += 1
+        else:
+            other += 1
+    bits = []
+    if retry:
+        bits.append("%d 个没取到（下次自动重试）" % retry)
+    if blocked:
+        bits.append("%d 个目标位置写不进去（要你确认）" % blocked)
+    if other:
+        bits.append("%d 个其它问题" % other)
+    where = shorten_home(Path(report_dir) / "verify_report.txt") if report_dir else "out/verify_report.txt"
+    return "⚠ " + " · ".join(bits) + " · 详情见 %s" % where
+
+
+def shorten_home(path):
+    """把家目录前缀换成 ~（推送里别塞一长串 /Users/xxx）。"""
+    text = str(path)
+    home = os.path.expanduser("~")
+    return "~" + text[len(home):] if text.startswith(home) else text
+
+
 def render(mode, items, meta, cfg, out_dir):
     """返回要打印的行列表（不含最后的校验行）。"""
     lines = []
@@ -461,7 +575,10 @@ def render(mode, items, meta, cfg, out_dir):
             lines += [it["text"] for it in items]
             lines.append("[%s] 已扫%d课%s · 下次 %s" % (source_label, meta["scanned"], more, nxt_txt))
         else:
-            lines.append("[%s] 已扫%d课 无新内容 · 下次 %s" % (source_label, meta["scanned"], nxt_txt))
+            # 有逐文件警告时不能说「无新内容」——那是「没取到」，不是「没有」
+            warn_n = len(meta.get("warnings") or [])
+            head = "无新内容" if not warn_n else "有文件没同步成功（%d 个，见下）" % warn_n
+            lines.append("[%s] 已扫%d课 %s · 下次 %s" % (source_label, meta["scanned"], head, nxt_txt))
         return lines
 
     if mode == "urgent":
@@ -666,6 +783,13 @@ def main(argv=None):
     if report_dir != out_dir:
         os.makedirs(report_dir, exist_ok=True)
     lines = render(mode, shown, meta, cfg, report_dir)
+    # 逐文件的小毛病（复制失败 / 本地已有不同内容 / 单个文件下载失败）不压制投递：
+    # 它们是警告不是故障。但必须原样透出到推送里（静默 ≠ 没事），压成一行、占一个行位。
+    warn_line = warning_line(meta.get("warnings") or [], report_dir)
+    if warn_line:
+        if mode != "full" and len(lines) >= max_lines:
+            lines = lines[:max(max_lines - 1, 0)]
+        lines.append(warn_line)
     if mode != "full":
         # 心跳/日报标题也计入五行契约。
         lines = lines[:max_lines]
@@ -687,8 +811,20 @@ def main(argv=None):
     ]
     if meta["notes"]:
         verify_report.append("异常: ❌ " + "; ".join(meta["notes"]))
+    warn_items = list(meta.get("warnings") or [])
+    if warn_items:
+        for w in warn_items[:10]:
+            verify_report.append("警告: ⚠ " + w)
+        if len(warn_items) > 10:
+            verify_report.append("警告: ⚠ …还有 %d 条同类，见下（未逐条列）" % (len(warn_items) - 10))
+        verify_report.append("警告汇总: " + warning_line(warn_items, report_dir))
+    for item in meta.get("versioned") or []:
+        verify_report.append("另存新版: " + str(item))
 
     # 先校验再投递。JSON 只是输出格式，不能绕过真实运行的发送步骤。
+    # 只有**结构性**失败才压制投递（登录失败 / 缺课 / 来源不可用 / 配置坏）；
+    # 逐文件的 ⚠ 警告照常投递 —— 2026-10-02 踩过：一个被 OneDrive 锁住的 PDF
+    # 加一条本地改动过的文件，让当天 149 个已下载文件全都没报出去。
     status, exit_code = "ok", 0
     delivery = "试跑，不发送" if args.dry_run else "无内容，未发送"
     if meta["missing"] or meta["notes"]:
@@ -751,7 +887,7 @@ def main(argv=None):
     verify_report.append("投递: " + delivery)
     (report_dir / "verify_report.txt").write_text("\n".join(verify_report), encoding="utf-8")
     if not args.dry_run:
-        _write_last_run(out_dir, started, status, shown, mode, delivery)
+        _write_last_run(out_dir, started, status, shown, mode, delivery, warnings=len(warn_items))
     elif not args.quiet and not args.json:
         print("（试跑：产出写在 %s，正常扫描的记录一个字都没动）" % report_dir)
     if exit_code:
@@ -764,6 +900,7 @@ def main(argv=None):
             "signals": [it["text"] for it in shown],
             "total_signals": len(items),
             "unclassified": len(unclassified),
+            "warnings": warn_items,
             "verify": verify_report,
             "dry_run": args.dry_run,
             "delivery": delivery,
@@ -788,13 +925,14 @@ def main(argv=None):
     return exit_code
 
 
-def _write_last_run(out_dir, started, status, shown, mode, delivery=""):
+def _write_last_run(out_dir, started, status, shown, mode, delivery="", warnings=0):
     try:
         (out_dir / "last_run.json").write_text(json.dumps({
             "time": started.strftime("%Y-%m-%d %H:%M"),
             "status": status,
             "mode": mode,
             "signals": len(shown),
+            "warnings": int(warnings),
             "summary": delivery or status,
             # 谁跑的：空 = 定时任务；fresh = 手动完整重扫（mk fresh）
             "source": (os.environ.get("MOODLE_KILLER_SOURCE") or "").strip(),

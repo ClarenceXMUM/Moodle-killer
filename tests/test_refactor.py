@@ -25,6 +25,7 @@ from unittest.mock import Mock, patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "moodle-killer" / "scripts"))
 import config_store as cs
+import harness_install as hi
 import mk
 import moodle_client as mc
 import moodle_prep as mp
@@ -52,12 +53,13 @@ class IsolatedTest(unittest.TestCase):
 
 
 class PipelineTests(IsolatedTest):
-    def run_pipeline(self, argv=(), items=None, notes=None, missing=None, sent=True):
+    def run_pipeline(self, argv=(), items=None, notes=None, missing=None, sent=True, warnings=None):
         cs.save_config(self.cfg)
         scanner = Mock()
         scanner.login.return_value = True
         scanner.state_dir = str(cs.state_dir())
-        meta = {"scanned": 1, "notifications": 0, "notes": notes or [], "missing": missing or []}
+        meta = {"scanned": 1, "notifications": 0, "notes": notes or [], "missing": missing or [],
+                "warnings": warnings or []}
         stdout, stderr = io.StringIO(), io.StringIO()
         with patch.object(mp, "MoodleClient", return_value=scanner), \
                 patch.object(mp, "collect", return_value=(items or [], [], meta)) as collect, \
@@ -136,6 +138,33 @@ class PipelineTests(IsolatedTest):
         self.assertEqual(code, 2)
         self.assertIn("❌", stderr)
         send.assert_not_called()
+
+    def test_per_file_warnings_are_delivered_not_swallowed(self):
+        """逐文件小毛病（复制失败 / 目标位置被占）只警告：报告照发，退出码 0。"""
+        (cs.out_dir() / "verify_report.txt").write_text("old", encoding="utf-8")
+        warnings = ["复制失败 /src/a.pdf: [Errno 11] Resource deadlock avoided",
+                    "目标位置不是文件（挡住同名文件）: /dst/b.pdf"]
+        code, send, _, _, stderr = self.run_pipeline(warnings=warnings)
+        self.assertEqual(code, 0)
+        self.assertEqual(send.call_count, 1)
+        shown = send.call_args.args[0]
+        self.assertIn("⚠", shown)
+        self.assertIn("1 个没取到（下次自动重试）", shown)
+        self.assertIn("1 个目标位置写不进去（要你确认）", shown)
+        self.assertNotIn("❌", shown)
+        report = (cs.out_dir() / "verify_report.txt").read_text(encoding="utf-8")
+        self.assertIn("⚠", report)
+        self.assertNotIn("❌", report)          # mk verify --run 只看 ❌
+        self.assertEqual(json.loads((cs.out_dir() / "last_run.json").read_text())["status"], "ok")
+        self.assertEqual(stderr, "")
+
+    def test_structural_failure_still_suppresses_delivery(self):
+        """结构性失败（缺课 / 扫描失败）仍然是硬失败：不投递、退出码 2。"""
+        code, send, _, _, stderr = self.run_pipeline(notes=["扫描失败 math: 登录页被改版"],
+                                                    warnings=["复制失败 /src/a.pdf: 被锁"])
+        self.assertEqual(code, 2)
+        send.assert_not_called()
+        self.assertIn("❌", stderr)
 
     def test_channel_test_does_not_change_config(self):
         before = cs.config_path().read_bytes()
@@ -597,6 +626,58 @@ class PlatformTests(IsolatedTest):
         stdout.reconfigure.assert_called_once_with(encoding="utf-8")
         stderr.reconfigure.assert_called_once_with(encoding="utf-8")
 
+    def test_windows_shim_is_created_on_python39(self):
+        """Windows 上生成 mk.cmd 必须只用 3.9 就有的 API。
+
+        踩过：原来用了 `Path.write_text(..., newline="")`，那是 3.10 才有的形参 →
+        Windows + Python 3.9 上 `mk install` 生成不出 mk 命令（TypeError 被吞成一句警告）。
+        """
+        with patch.object(ps, "system", return_value="windows"), \
+                patch.object(ps, "bin_dir", return_value=self.root / "bin"):
+            shim = ps.write_shim(r"C:\repo\moodle-killer\scripts\mk.py")
+        raw = shim.read_bytes()
+        self.assertEqual(shim.name, "mk.cmd")
+        self.assertIn(b"@echo off", raw)
+        self.assertIn(b"mk.py", raw)
+        # CRLF 且没有被文本模式二次翻译成 \r\r\n
+        self.assertIn(b"\r\n", raw)
+        self.assertNotIn(b"\r\r\n", raw)
+
+    def test_agent_dir_table_is_not_hardcoded_to_one_assistant(self):
+        """装到哪必须按「各家自己的规矩」算，不能写死某一家。"""
+        # 表里写死的事实：Hermes 原生 Windows 的 home 不是 ~/.hermes
+        self.assertEqual(hi._AGENT_DEFAULTS["hermes"]["windows"], "%LOCALAPPDATA%/hermes/skills")
+        self.assertEqual(hi._AGENT_DEFAULTS["hermes"]["mac"], "~/.hermes/skills")
+        self.assertEqual(hi._AGENT_DEFAULTS["claude"]["mac"], "~/.claude/skills")
+        # 环境变量优先
+        with patch.dict(os.environ, {"HERMES_HOME": str(self.root / "hh")}):
+            self.assertEqual(hi.agent_base("hermes"), str(self.root / "hh" / "skills"))
+        # 只有空白 = 视为未设置，走平台默认
+        with patch.dict(os.environ, {"HERMES_HOME": "   "}):
+            self.assertTrue(hi.agent_base("hermes").endswith(os.path.join(".hermes", "skills")))
+        # 不认识的名字 → 报错，绝不瞎猜一个目录
+        with self.assertRaises(ValueError):
+            hi.agent_base("这个助手不存在")
+        # 表里每一项都必须能算出绝对路径（不能算出相对路径就往上装）
+        for name in hi.ALL_AGENTS:
+            with self.subTest(agent=name):
+                self.assertTrue(os.path.isabs(hi.agent_base(name)))
+
+    def test_hermes_dir_on_windows_uses_localappdata_not_dot_hermes(self):
+        """Windows 上必须走 %LOCALAPPDATA%\\hermes，不能退回 ~/.hermes（否则 Hermes 读不到）。"""
+        env = {k: v for k, v in os.environ.items() if k != "HERMES_HOME"}
+        env["MOODLE_KILLER_PLATFORM"] = "windows"
+        env["LOCALAPPDATA"] = r"C:\Users\tester\AppData\Local"
+        with patch.dict(os.environ, env, clear=True):
+            out = hi.agent_base("hermes")
+            self.assertTrue(ps.is_absolute_like(out), out)   # 要在 Windows 视角下判断
+        self.assertNotIn(".hermes", out)
+        self.assertIn("hermes", out)
+
+    def test_install_table_actually_uses_the_resolved_hermes_dir(self):
+        """安装表里存的必须就是解析器算出来的那个目录（有函数不接上去等于没修）。"""
+        self.assertEqual(hi.HARNESSES["hermes"]["global"], [hi._hermes_skills_base()])
+
     def test_existing_twenty_self_checks_in_configured_fixture(self):
         # 安装记录和 shim 是测试夹具，不执行全机安装，也不伪造登录结果。
         (cs.home() / "install.json").write_text('{"harnesses": ["fixture"]}')
@@ -676,8 +757,11 @@ class EndToEndTests(IsolatedTest):
             self.assertIn("讲义 / notes.txt", deliveries[0]["text"])
             self.assertIn("Course Information.pdf", deliveries[0]["text"])
             self.assertTrue((self.root / "teams-files" / "Course Information" / "Course Information.pdf").exists())
-            files = list((self.root / "files").glob("*.txt"))
+            # 资料夹里的文件现在按「类别桶」归档（2026-10-06 编排改动）——
+            # 资料夹名「讲义」命中 Lecture Notes 桶，于是落在 `Lecture Notes/` 下。
+            files = list((self.root / "files").glob("*/notes.txt"))
             self.assertEqual(len(files), 1)
+            self.assertEqual(files[0].parent.name, "Lecture Notes")
             self.assertEqual(files[0].read_text(), "短小的课堂笔记")
             self.assertTrue(all(ok for ok, _ in verify.check_run()))
         finally:
@@ -688,77 +772,99 @@ class EndToEndTests(IsolatedTest):
 
 @unittest.skipIf(os.name == "nt", "Bash 安装器在 macOS/Linux 上验证")
 class InstallerTests(IsolatedTest):
-    def install(self, scenario, dry=False):
-        # 替身 Python 只模拟命令退出码和依赖可用性，安装脚本本身真实运行。
+    """install.sh 的契约（2026-10-06 改版：脚本不再自己装依赖，全部交给 mk install）。"""
+
+    def make_fake_python(self, name="pyfake", scenario="ok"):
+        """替身解释器：只模拟版本判定与 mk install 的退出码，安装脚本本身真实运行。"""
         fake_bin = self.root / "bin"
-        fake_bin.mkdir()
-        wrapper = fake_bin / "python3"
-        wrapper.write_text("#!%s\n" % sys.executable + r'''
+        fake_bin.mkdir(exist_ok=True)
+        exe = fake_bin / name
+        exe.write_text("#!%s\n" % sys.executable + r'''
 import json, os, pathlib, sys
 root = pathlib.Path(os.environ['MOODLE_KILLER_HOME'])
 args = sys.argv[1:]
 scenario = os.environ['MK_INSTALL_SCENARIO']
 with (root / 'calls.jsonl').open('a') as f:
     f.write(json.dumps(args) + '\n')
-if args == ['-']:
-    code = sys.stdin.read()
-    if 'missing = []' in code:
-        sys.exit(0 if (root / 'deps_ready').exists() else 1)
+if args[:1] == ['-c']:                 # 版本判定 / 打印版本
     sys.exit(1 if scenario == 'old_python' else 0)
-if args[:2] == ['-m', 'pip']:
-    if scenario == 'success' or (scenario == 'pep668' and 'venv' in sys.argv[0]):
-        (root / 'deps_ready').touch()
-        sys.exit(0)
-    sys.exit(1)
-if args[:2] == ['-m', 'venv']:
-    if scenario == 'failed':
-        sys.exit(1)
-    target = pathlib.Path(args[2]) / 'bin' / 'python'
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(pathlib.Path(sys.argv[0]).read_text())
-    target.chmod(0o755)
-    sys.exit(0)
-if args[-1:] == ['install']:
+if args[-1:] == ['install']:           # 真正的安装动作（由 mk.py 完成）
+    if scenario == 'mk_failed':
+        sys.stderr.write('假装安装失败\n')
+        sys.exit(2)
     (root / 'installed').touch()
     sys.exit(0)
-sys.exit(3)
+sys.exit(3)                            # 别的调用都不该发生
 ''')
-        wrapper.chmod(0o755)
-        env = dict(os.environ, PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
-                   MK_INSTALL_SCENARIO=scenario)
-        result = subprocess.run(["bash", str(ROOT / "install.sh")] + (["--dry-run"] if dry else []),
-                                env=env, capture_output=True, text=True, timeout=20)
-        calls = [json.loads(line) for line in (self.root / "calls.jsonl").read_text().splitlines()]
+        exe.chmod(0o755)
+        return exe
+
+    def run_installer(self, argv=(), scenario="ok", path_prefix=None):
+        env = dict(os.environ, MK_INSTALL_SCENARIO=scenario)
+        if path_prefix:
+            env["PATH"] = str(path_prefix) + os.pathsep + env["PATH"]
+        result = subprocess.run(["bash", str(ROOT / "install.sh")] + list(argv),
+                                env=env, capture_output=True, text=True, timeout=30)
+        calls = []
+        log = self.root / "calls.jsonl"
+        if log.exists():
+            calls = [json.loads(line) for line in log.read_text().splitlines()]
         return result, calls
 
-    def test_missing_dependencies_are_installed_before_mk(self):
-        result, calls = self.install("success")
+    def test_install_delegates_the_whole_job_to_mk_install(self):
+        """脚本自己不再 pip 装依赖 —— 建环境、铺副本、生成快捷入口全交给 mk install。"""
+        exe = self.make_fake_python()
+        result, calls = self.run_installer(["--python", str(exe)])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.root / "installed").exists())
-        self.assertTrue(any(args[:2] == ["-m", "pip"] for args in calls))
+        self.assertTrue(any(args[-1:] == ["install"] for args in calls), calls)
+        self.assertFalse(any(args[:2] == ["-m", "pip"] for args in calls),
+                         "依赖该由 mk install 在专属环境里装，脚本别自己动手")
 
-    def test_pep668_falls_back_to_persistent_venv(self):
-        result, calls = self.install("pep668")
+    def test_it_picks_a_modern_python_over_the_old_one(self):
+        """机器上同时有 3.9 和 3.13 时，必须挑 3.13（3.9 已经不够用了）。
+
+        证明方式：PATH 最前面放一个叫 `python3.13` 的替身，系统里还躺着一个真的 3.9。
+        只有「按 3.13 → 3.12 → 3.11 → 3.9 的顺序找」才会命中替身 ——
+        顺序错了就会去用系统那个 3.9，替身的调用记录（calls.jsonl）就一个字都不会有。
+        """
+        exe = self.make_fake_python("python3.13")
+        result, calls = self.run_installer(path_prefix=exe.parent)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue((self.root / "venv/bin/python").exists())
         self.assertTrue((self.root / "installed").exists())
-        self.assertEqual(sum(args[:2] == ["-m", "pip"] for args in calls), 3)
+        self.assertTrue(calls, "替身一次都没被调用 —— 说明挑的不是 3.13")
+        self.assertTrue(any(a[-1:] == ["install"] for a in calls), calls)
 
-    def test_failed_dependencies_never_run_mk(self):
-        result, _ = self.install("failed")
+    def test_old_python_aborts_before_doing_anything(self):
+        exe = self.make_fake_python()
+        result, calls = self.run_installer(["--python", str(exe)], scenario="old_python")
         self.assertNotEqual(result.returncode, 0)
+        self.assertIn("不合格", result.stderr)
         self.assertFalse((self.root / "installed").exists())
+        self.assertFalse(any(args[-1:] == ["install"] for args in calls))
 
-    def test_dry_run_does_not_install_dependencies(self):
-        result, calls = self.install("failed", dry=True)
-        self.assertEqual(result.returncode, 0)
-        self.assertFalse(any(args[:1] == ["-m"] for args in calls))
-        self.assertFalse((self.root / "installed").exists())
-
-    def test_old_python_aborts_before_dependencies(self):
-        result, calls = self.install("old_python")
+    def test_failed_mk_install_reports_failure(self):
+        exe = self.make_fake_python()
+        result, _ = self.run_installer(["--python", str(exe)], scenario="mk_failed")
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(calls, [["-"]])
+        self.assertIn("安装失败", result.stderr)
+
+    def test_dry_run_changes_nothing(self):
+        exe = self.make_fake_python()
+        result, calls = self.run_installer(["--python", str(exe), "--dry-run"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.root / "installed").exists())
+        self.assertFalse(any(args[-1:] == ["install"] for args in calls))
+
+    def test_help_text_teaches_the_gui_entry(self):
+        """装完要告诉用户敲 mkgui —— 这是三种用法里的主用法。"""
+        exe = self.make_fake_python()
+        result, _ = self.run_installer(["--python", str(exe)])
+        self.assertIn("mkgui", result.stdout)
+
+    def test_unknown_flag_is_rejected(self):
+        result, _ = self.run_installer(["--nope"])
+        self.assertNotEqual(result.returncode, 0)
 
 
 class FreshRunTests(IsolatedTest):

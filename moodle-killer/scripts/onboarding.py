@@ -561,17 +561,20 @@ def pick_course_dirs(root, interactive=True, cfg=None):
 
 
 # ── 定时任务安装 ───────────────────────────────────────────────────────────
-def _runner_command():
-    return ps.command_line([sys.executable or "python3",
+def _runner_command(python=None):
+    return ps.command_line([python or sys.executable or "python3",
                             os.path.join(os.path.dirname(os.path.abspath(__file__)), "moodle_prep.py")])
 
 
-def install_schedule(kind="auto"):
+def install_schedule(kind="auto", python=None):
     """把每日任务挂到系统上。怎么挂（launchd / cron / 任务计划程序）由 platform_support 决定，
-    这里只负责把「跑什么、几点跑、日志写哪」告诉它。返回 (ok, message)。"""
+    这里只负责把「跑什么、几点跑、日志写哪」告诉它。返回 (ok, message)。
+
+    `python`：用哪个解释器跑（安装时传专属环境里的那个，免得又退回系统自带那份）。
+    """
     cfg = cs.load_config()
     times = cs.get_path(cfg, "delivery.schedule") or ["08:30"]
-    cmd = _runner_command()
+    cmd = _runner_command(python=python)
     log = cs.logs_dir() / "moodle.log"
     return ps.install_scheduler(times, cmd, str(log), kind=kind)
 
@@ -647,8 +650,292 @@ def list_questions(advanced=False):
     return out
 
 
+def quick_setup(username=None, password=None, url=None, root=None, as_json=False):
+    """一键全自动配置：输入账号密码 -> 自动验证 -> 自动发现课程 -> 自动建 Moodle/ 目录 -> 开启默认排期。"""
+    cs.init_home()
+
+    if not username:
+        if sys.stdin.isatty():
+            print(_c("1", "\n🎒 Moodle-killer · 极速配置向导"))
+            print(_c("90", "只需输入一次学号与密码，其余全部自动完成。\n"))
+            try:
+                username = input(_c("36", "? ") + "请输入你的 Moodle 学号 / 用户名：\n  ").strip()
+            except (KeyboardInterrupt, EOFError):
+                print("\n已取消。")
+                return 130
+        else:
+            err = "缺少用户名/学号。请提供 --user 或在交互式终端运行。"
+            if as_json:
+                print(json.dumps({"ok": False, "error": err}, ensure_ascii=False))
+            else:
+                print("❌ " + err)
+            return 2
+
+    if not password:
+        if sys.stdin.isatty():
+            try:
+                import getpass
+                password = getpass.getpass(_c("36", "? ") + "请输入登录密码（输入时不显示）：\n  ").strip()
+            except (KeyboardInterrupt, EOFError):
+                print("\n已取消。")
+                return 130
+        else:
+            err = "缺少登录密码。请提供 --password 或在交互式终端运行。"
+            if as_json:
+                print(json.dumps({"ok": False, "error": err}, ensure_ascii=False))
+            else:
+                print("❌ " + err)
+            return 2
+
+    if not username or not password:
+        err = "学号或密码不能为空。"
+        if as_json:
+            print(json.dumps({"ok": False, "error": err}, ensure_ascii=False))
+        else:
+            print("❌ " + err)
+        return 2
+
+    cfg = cs.load_config()
+    if url:
+        cs.set_path(cfg, "moodle.url", url.strip())
+    elif not cs.get_path(cfg, "moodle.url"):
+        cs.set_path(cfg, "moodle.url", "https://l.xmu.edu.my")
+
+    cs.set_path(cfg, "moodle.user", str(username).strip())
+    cs.set_path(cfg, "moodle.password", str(password).strip())
+    cs.save_config(cfg)
+
+    if not as_json:
+        print(_c("90", "\n  正在验证登录学校 Moodle ..."))
+
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from moodle_client import MoodleClient
+    client = MoodleClient()
+    logged_in = False
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            logged_in = bool(client.login())
+    except Exception as e:
+        err_msg = "登录失败：%s" % e
+        if as_json:
+            print(json.dumps({"ok": False, "error": err_msg}, ensure_ascii=False, indent=2))
+        else:
+            print("  ❌ " + err_msg)
+        return 2
+
+    if not logged_in:
+        err_msg = "登录失败：学号或密码错误，请检查后再试。"
+        if as_json:
+            print(json.dumps({"ok": False, "error": err_msg}, ensure_ascii=False, indent=2))
+        else:
+            print("  ❌ " + err_msg)
+        return 2
+
+    if not as_json:
+        print("  ✅ 登录成功！正在抓取当前学期所有在读课程 ...")
+
+    # 确定课件总目录
+    if not root:
+        root = cs.get_path(cfg, "download.root") or ps.default_download_root()
+    root = os.path.abspath(ps.expand_path(root))
+    try:
+        os.makedirs(root, exist_ok=True)
+    except Exception:
+        pass
+    cs.set_path(cfg, "download.root", root)
+
+    # 抓取在读课程并初始化目录
+    try:
+        found = client.discover_courses()
+    except Exception:
+        found = []
+
+    courses = cs.load_courses()
+    tpl = cs.get_path(cfg, "download.folder_template") or "{code} {name}"
+    attached = []
+
+    for c in found:
+        key = c["name"].lower()
+        key = "".join(ch if (ch.isalnum() or ch in "_-") else "_" for ch in key)
+        key = key.strip("_")[:24] or ("course%s" % c["id"])
+
+        code = ""
+        try:
+            from moodle_client import resolve_course_code
+            code = resolve_course_code(c, c["name"])
+        except Exception:
+            pass
+
+        entry = courses.get(key, {})
+        entry.update({
+            "id": c["id"],
+            "name": c["name"],
+            "mute": False
+        })
+        if c.get("shortname"):
+            entry["shortname"] = c["shortname"]
+        if code:
+            entry["code"] = code
+
+        folder_name = cs.render_folder_name(entry, tpl)
+        course_dir = os.path.join(root, folder_name) + os.sep
+        try:
+            os.makedirs(course_dir, exist_ok=True)
+        except Exception:
+            pass
+        entry["path"] = course_dir
+        courses[key] = entry
+        attached.append({
+            "id": c["id"],
+            "name": c["name"],
+            "code": code,
+            "folder": folder_name,
+            "path": course_dir
+        })
+
+    cs.save_courses(courses)
+
+    # 默认推送与排期
+    if not cs.get_path(cfg, "delivery.schedule"):
+        cs.set_path(cfg, "delivery.schedule", ["08:30"])
+    if not cs.get_path(cfg, "delivery.channel"):
+        cs.set_path(cfg, "delivery.channel", "auto")
+    if not cs.get_path(cfg, "output.mode"):
+        cs.set_path(cfg, "output.mode", "heartbeat")
+    cs.save_config(cfg)
+
+    try:
+        import mk
+        mk._sync_scheduler(cfg)
+    except Exception:
+        pass
+
+    clear_progress()
+
+    if as_json:
+        res = {
+            "ok": True,
+            "message": "配置成功",
+            "root": root,
+            "courses_count": len(attached),
+            "courses": attached,
+            "schedule": "每天 08:30",
+            "channel": cs.get_path(cfg, "delivery.channel")
+        }
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
+    print(_c("1", "\n🎉 Moodle-killer 配置完成！\n"))
+    if attached:
+        print("  📘 已接管这学期的 %d 门课程：" % len(attached))
+        for it in attached:
+            code_tag = ("[%s] " % it["code"]) if it["code"] else ""
+            print("    • %s%s" % (code_tag, it["name"]))
+    else:
+        print("  ⚠️ 暂未发现当前在读课程（可能未到开课时间或选课为空）。")
+
+    print("\n  📁 课件同步文件夹：%s" % root)
+    print("  ⏰ 自动检查时间：每天早上 08:30")
+    print(_c("90", "\n  💡 提示：平时无需任何手动操作。"))
+    print(_c("90", "  如果移动了 Moodle 文件夹或想改提醒时间，随时跟 AI 助手说一声即可。\n"))
+    return 0
+
+
+def rebind_folder(new_root=None, as_json=False):
+    """当用户移动了 Moodle 文件夹后，快速一键重新绑定路径。"""
+    cs.init_home()
+    cfg = cs.load_config()
+    old_root = cs.get_path(cfg, "download.root") or ps.default_download_root()
+    courses = cs.load_courses()
+
+    if not new_root:
+        home = os.path.expanduser("~")
+        candidates = [
+            os.path.join(home, "Desktop", "Moodle"),
+            os.path.join(home, "Documents", "Moodle"),
+            os.path.join(home, "Downloads", "Moodle"),
+            os.path.join(home, "Moodle"),
+        ]
+        if ps.is_windows():
+            for d in ("D", "E", "F"):
+                candidates.append("%s:\\Moodle" % d)
+                candidates.append("%s:\\Documents\\Moodle" % d)
+
+        found_cands = [c for c in candidates if os.path.isdir(c) and os.path.abspath(c) != os.path.abspath(old_root)]
+        if not found_cands:
+            err = "未自动检测到移动后的 Moodle 文件夹。请手动指定新路径，例如：mk rebind <新路径>"
+            if as_json:
+                print(json.dumps({"ok": False, "error": err}, ensure_ascii=False))
+            else:
+                print("❌ " + err)
+            return 1
+        new_root = found_cands[0]
+
+    target_root = os.path.abspath(ps.expand_path(new_root))
+    if not os.path.isdir(target_root):
+        err = "指定的目录不存在：%s" % target_root
+        if as_json:
+            print(json.dumps({"ok": False, "error": err}, ensure_ascii=False))
+        else:
+            print("❌ " + err)
+        return 1
+
+    cs.set_path(cfg, "download.root", target_root)
+    cs.save_config(cfg)
+
+    updated = []
+    tpl = cs.get_path(cfg, "download.folder_template") or "{code} {name}"
+    for k, c in courses.items():
+        folder_name = cs.render_folder_name(c, tpl)
+        new_course_path = os.path.join(target_root, folder_name) + os.sep
+        c["path"] = new_course_path
+        os.makedirs(new_course_path, exist_ok=True)
+        updated.append(folder_name)
+
+    cs.save_courses(courses)
+
+    if as_json:
+        print(json.dumps({
+            "ok": True,
+            "message": "已重新绑定文件夹",
+            "root": target_root,
+            "updated_courses": len(updated)
+        }, ensure_ascii=False, indent=2))
+        return 0
+
+    print(_c("1", "\n✅ 课件主目录已成功重新绑定至：\n  %s\n" % target_root))
+    print("  已同步更新 %d 门课程的子文件夹路径。" % len(updated))
+    return 0
+
+
 def main(argv):
     advanced = "--advanced" in argv
+    as_json = "--json" in argv
+
+    if "--quick" in argv or "--quick-setup" in argv or "quick" in argv:
+        user = None
+        pwd = None
+        url = None
+        root = None
+        for i, a in enumerate(argv):
+            if a in ("--user", "-u") and i + 1 < len(argv):
+                user = argv[i + 1]
+            elif a in ("--password", "--pass", "-p") and i + 1 < len(argv):
+                pwd = argv[i + 1]
+            elif a in ("--url",) and i + 1 < len(argv):
+                url = argv[i + 1]
+            elif a in ("--root",) and i + 1 < len(argv):
+                root = argv[i + 1]
+        return quick_setup(username=user, password=pwd, url=url, root=root, as_json=as_json)
+
+    if "--rebind" in argv or "rebind" in argv:
+        target = None
+        for i, a in enumerate(argv):
+            if a in ("--rebind", "rebind") and i + 1 < len(argv) and not argv[i + 1].startswith("-"):
+                target = argv[i + 1]
+                break
+        return rebind_folder(new_root=target, as_json=as_json)
+
     if "--list" in argv:
         print(json.dumps(list_questions(advanced=advanced), ensure_ascii=False, indent=2))
         return 0
@@ -672,10 +959,11 @@ def main(argv):
     if "--fresh" in argv:
         clear_progress()
     if not sys.stdin.isatty():
-        print("非交互环境。用：mk setup --list 拿问题清单，再 mk setup --answers '<json>'")
+        print("非交互环境。用：mk setup --list 拿问题清单，或使用极速模式：mk quick-setup -u <学号> -p <密码>")
         return 2
     return run_interactive(advanced=advanced)
 
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
+

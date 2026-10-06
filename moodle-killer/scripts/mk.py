@@ -934,6 +934,177 @@ def cmd_fresh(args):
     return code
 
 
+BUCKET_SAMPLES = [
+    "Fraleigh.pdf", "Textbook Chapter 1.pdf", "参考书 Abstract Algebra.pdf",
+    "Lecture 1 Slides.pdf", "课件-第2讲.pptx", "Lecture Notes (2026/09)/PDE2609 - Lecture 1.pdf",
+    "Chap-1-Descriptive-Statistics.pdf", "Notes on Chapter 4 in 2025/4-1.jpg",
+    "Assignment 2 Description.pdf", "Tutorial 3.pdf", "习题解答 Chapter 5.pdf",
+    "Group Project Report.pdf", "MAT201 Project Brief.pdf",
+    "Mathematical Analysis Beamer Presentation Template.pdf", "Group Presentation.pptx",
+    "Course-Information.pdf", "Dataset/Animals.txt",
+]
+
+
+def cmd_buckets(args):
+    """看/改「类别桶」的判定规则 —— 这是**初始化阶段**的活。
+
+    用户的规矩（2026-10-06）：Moodle 不像 Teams 那样预置目录，所以手动规定类别桶；
+    规则在初始化时定稿写进配置，之后纯脚本执行、不再经 Agent。
+    所以这条命令做两件事：拿**你这门课真实的活动/文件**演示会落到哪个桶（供初始化时校准），
+    以及就地改关键词。
+    """
+    cfg = cs.load_config()
+    import moodle_client as mc
+    if cs.ensure_buckets(cfg):
+        # 第一次跑就是把规则**定稿写进配置文件**（用户要的「初始化时写好这个判断」）
+        ok("类别桶规则已写入配置 %s（以后改默认值不会偷偷动你的归类）" % cs.config_path())
+        cfg = cs.load_config()
+    if getattr(args, "value", None) is not None:
+        bucket = str(args.value).strip()
+        if not bucket:
+            bad("桶名不能为空")
+            return 2
+        words = [w.strip() for w in str(getattr(args, "rest", None) and
+                                       " ".join(args.rest) or "").split(",") if w.strip()]
+        rules = dict(cs.get_path(cfg, "download.buckets") or {})
+        rules[bucket] = words
+        cs.set_path(cfg, "download.buckets", rules)
+        cs.save_config(cfg)
+        if words:
+            ok("桶「%s」的关键词 → %s" % (bucket, "、".join(words)))
+        else:
+            ok("桶「%s」已建好（暂时没有关键词，靠以后补）" % bucket)
+        return 0
+
+    rules, fallback = mc.bucket_rules(cfg)
+    if getattr(args, "demo", False):
+        print(_c("1", "\n  拿一批典型文件名演示判定（规则改完可以再跑一次看效果）：\n"))
+        for name in BUCKET_SAMPLES:
+            bucket = mc.classify_bucket(name, cfg=cfg)
+            print("    %-58s → %s" % (name[:58], bucket))
+        print(_c("90", "\n  改词：mk buckets \"Exercise\" \"exercise,习题,作业,答案\"\n"))
+        return 0
+
+    print(_c("1", "\n  课内编排：%s（判不出类别的进「%s」）"
+             % (cs.get_path(cfg, "download.organize") or "bucket", fallback)))
+    print(_c("90", "\n  类别桶与关键词（**初始化时定稿**，之后扫描纯脚本跑，不再需要 Agent）："))
+    for bucket, kws in rules.items():
+        print("    %-16s %s" % (bucket, "、".join(kws) if kws else "（兜底桶，没有关键词）"))
+
+    courses = cs.load_courses()
+    rows = []
+    for _key, entry in sorted((courses or {}).items()):
+        if not isinstance(entry, dict):
+            continue
+        try:
+            with open(cs.state_path(entry.get("id")), encoding="utf-8") as f:
+                state = json.load(f)
+        except Exception:
+            continue
+        for rkey, name in (state.get("resources") or {}).items():
+            text = str(name or "")
+            if " / " in text:
+                head, _, tail = text.partition(" / ")
+                info = {"folder": head.strip(), "filename": tail.strip(), "name": text}
+            else:
+                info = {"name": text}
+            sub = mc.placement_subdir(str(rkey), info, cfg)
+            if sub:
+                rows.append((entry.get("name") or "", text, sub))
+    if rows:
+        counts = {}
+        for _cname, _n, sub in rows:
+            top = sub.split(os.sep)[0]
+            counts[top] = counts.get(top, 0) + 1
+        print(_c("1", "\n  拿你已下载的 %d 个文件演示（当前规则下的落点）：" % len(rows)))
+        for bucket, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])):
+            print("    %-16s %d 个文件" % (bucket, n))
+        odd = [row for row in rows if row[2].split(os.sep)[0] == fallback]
+        if odd:
+            print(_c("90", "\n  落在「%s」的（想改判定就补关键词）：" % fallback))
+            for _course, n, _s in odd[:12]:
+                print("    %s" % n[:70])
+            if len(odd) > 12:
+                print(_c("90", "    …还有 %d 条" % (len(odd) - 12)))
+    else:
+        print(_c("90", "\n  还没有已下载的课程文件可以演示；先 mk fresh 跑一轮，或 mk buckets --demo 看示例。"))
+    print(_c("90", "\n  改关键词：mk buckets \"Exercise\" \"exercise,习题,作业,答案\"（逗号分隔）"))
+    print(_c("90", "  看典型例子：mk buckets --demo ｜ 真的归位：mk organize（只预览）\n"))
+    return 0
+
+
+def cmd_organize(args):
+    """旧文件归位：把以前平铺的文件搬进它们该在的活动文件夹。
+
+    默认**只预览**（哪个文件 → 搬到哪），一个字节都不动；`--apply --yes` 才搬，
+    `--undo <清单>` 原路搬回。理由见 organize.py 模块头。
+    """
+    import organize as og
+    cfg = cs.load_config()
+    if getattr(args, "undo", None):
+        path = args.undo
+        try:
+            result = og.undo(path)
+        except Exception as exc:
+            bad("回滚失败：%s" % exc)
+            return 2
+        print(_c("1", "\n  按清单原路搬回（%s）：" % path))
+        ok("搬回 %d 个" % len(result["restored"]))
+        for s in result["skipped"]:
+            print(_c("90", "  跳过 %s" % s))
+        for s in result["failed"]:
+            bad("失败 %s" % s)
+        return 2 if result["failed"] else 0
+
+    courses = cs.load_courses()
+    if not courses:
+        warn("还没盯任何课（mk add 之后再来）")
+        return 0
+    items = og.plan(courses, cfg)
+    counts = og.summarize(items)
+    todo = [it for it in items if it["status"] == "待搬"]
+
+    if getattr(args, "json", False):
+        print(json.dumps({"counts": counts, "items": items}, ensure_ascii=False, indent=2))
+        return 0
+
+    print(_c("1", "\n  课内文件编排：%s（%s）" % (
+        cs.get_path(cfg, "download.organize") or "bucket",
+        "按类别桶分（教材/讲义/习题…）" if (cs.get_path(cfg, "download.organize")
+                                          or "bucket") != "flat" else "全部平铺")))
+    print(_c("90", "  待搬 %d ｜ 已在位 %d ｜ 跳过 %d"
+             % (counts.get("待搬", 0), counts.get("已在位", 0), counts.get("跳过", 0))))
+    if not todo:
+        ok("不用搬：能认出来的文件都已经在各自的桶里了。")
+        return 0
+    view = og.bucket_view(todo)
+    if view:
+        print(_c("1", "\n  归入这些桶："))
+        for folder, n in view.items():
+            print("    %-28s %d 个文件" % (folder, n))
+    print(_c("1", "\n  清单（源文件 → 目标文件夹，同卷原子移动、搬完核对哈希）："))
+    for line in og.preview_lines(items):
+        print(line)
+    if not getattr(args, "apply", False):
+        print(_c("90", "\n  一个字节都还没动。确认要搬：mk organize --apply --yes"))
+        print(_c("90", "  （搬之前会写一份清单到 out/，随时 mk organize --undo <清单> 原路搬回）\n"))
+        return 0
+    if not getattr(args, "yes", False):
+        warn("要真的搬必须再加 --yes：mk organize --apply --yes")
+        print(_c("90", "  这是故意的：搬文件是不可逆动作，命令得写全。\n"))
+        return 2
+    result, manifest = og.apply_plan(items, out_dir=cs.out_dir())
+    ok("搬好 %d 个" % len(result["moved"]))
+    if result["failed"]:
+        for f in result["failed"]:
+            bad(f)
+    for s in (result.get("stopped") and ["中途停下：剩下的没搬，清单已落盘"] or []):
+        warn(s)
+    print(_c("90", "  清单：%s" % manifest))
+    print(_c("90", "  要搬回去：mk organize --undo %s\n" % manifest))
+    return 2 if result["failed"] else 0
+
+
 def cmd_doctor(args):
     import onboarding
     cfg = cs.load_config()
@@ -950,17 +1121,39 @@ def cmd_doctor(args):
         checks.append({"level": level, "name": name, "detail": detail, "fix": fix})
 
     # 1 Python / 依赖
+    try:
+        import bootstrap as _bs
+        minv = _bs.MIN_VERSION
+    except Exception:
+        _bs, minv = None, (3, 11)
     v = sys.version_info
-    if v >= (3, 9):
+    if v[:2] >= minv:
         add("ok", "Python 版本", "%d.%d.%d" % (v[0], v[1], v[2]))
     else:
-        add("bad", "Python 版本", "%d.%d.%d 太旧" % (v[0], v[1], v[2]), "装 Python 3.9+")
+        add("bad", "Python 版本", "%d.%d.%d 太旧（要 %s+）" % (v[0], v[1], v[2], ".".join(map(str, minv))),
+            "mk install（会自己补一个合格的解释器）")
     for mod in ("requests", "yaml"):
         try:
             __import__(mod)
             add("ok", "依赖 %s" % mod, "已安装")
         except ImportError:
             add("bad", "依赖 %s" % mod, "缺失", "pip install requests PyYAML")
+    # 用哪个解释器在跑：安装时建的专属环境 vs 系统自带那份
+    if _bs is not None:
+        try:
+            envpy = _bs.env_python()
+            if envpy:
+                eok, ever, _why = _bs.probe(envpy)
+                same = os.path.realpath(str(envpy)) == os.path.realpath(sys.executable)
+                add("ok" if eok else "bad", "独立运行环境",
+                    "%s（%s）：%s" % (envpy, _bs._s(ever) if ever else "读不到版本",
+                                     "当前正在用它" if same else "已建好，但当前这个终端还没用它"),
+                    "" if eok else "mk install")
+            else:
+                add("warn", "独立运行环境", "还没建，现在用的是系统自带那份 %s" % sys.executable,
+                    "mk install（建专属环境；系统 Python 被系统更新换掉也不受影响）")
+        except Exception as e:
+            add("warn", "独立运行环境", "查不到：%s" % e, "mk install")
 
     # 2 数据目录
     try:
@@ -1069,7 +1262,43 @@ def cmd_doctor(args):
         else:
             add("warn", "下载目录不存在", root, "第一次运行会自动建，或先 mkdir -p %s" % root)
 
-    # 7 通道
+    # 7 课内编排（2026-10-06）：所有文件按「类别桶」归档；旧文件要不要归位由用户决定
+    organize_mode = str(cs.get_path(cfg, "download.organize") or "bucket")
+    frozen = False
+    try:
+        import yaml as _yaml
+        with open(cs.config_path(), encoding="utf-8") as _f:
+            _raw = _yaml.safe_load(_f) or {}
+        _dl = _raw.get("download") if isinstance(_raw.get("download"), dict) else {}
+        frozen = bool((_dl or {}).get("buckets"))
+    except Exception:
+        frozen = False
+    if organize_mode == "flat":
+        add("ok", "课内编排", "flat：所有文件平铺在课程目录（老行为）")
+    elif not frozen:
+        # 规则还只活在代码默认值里 → 以后升级改默认值会静默改变已有文件的归类
+        add("warn", "课内编排", "bucket：规则还没写进你的配置",
+            "跑一次 mk buckets 定稿（初始化时该做的活）")
+    else:
+        try:
+            import moodle_client as mc
+            import organize as og
+            rules, fallback = mc.bucket_rules(cfg)
+            plan_items = og.plan(courses, cfg)
+            counts = og.summarize(plan_items)
+            pending = counts.get("待搬", 0)
+            detail = "bucket：%d 个类别桶（%s…），判不出的进「%s」" % (
+                len(rules), "、".join(list(rules)[:3]), fallback)
+        except Exception as exc:
+            pending = 0
+            detail = "bucket（规则读不出来：%s）" % exc
+        if pending:
+            add("warn", "课内编排", detail + "，还有 %d 个旧文件平铺着" % pending,
+                "跑 mk buckets 看规则、mk organize 看清单（都只预览），确认后 mk organize --apply --yes")
+        else:
+            add("ok", "课内编排", detail + "，没有待归位的旧文件")
+
+    # 8 通道
     ch = str(cs.get_path(cfg, "delivery.channel") or "")
     if ch == "auto":
         try:
@@ -1116,8 +1345,14 @@ def cmd_doctor(args):
             "让 Agent 把这个文件夹装成技能（它会自己找目录），或跑 install.sh / install.ps1")
 
     # 12 系统
-    add("ok", "系统", "%s ｜ 定时用 %s ｜ 数据在 %s" % (
-        ps.display_system(), ps.scheduler_short(), cs.home()))
+    # 说事实：真在跑的是哪个调度源。宿主平台（Hermes 之类）有定时任务时，
+    # 本工具就绝不会再装 launchd/cron/计划任务 —— 别在体检里写一个不存在的调度器。
+    if _hermes_cron_next_run():
+        sched_bits = "定时用宿主平台的定时任务"
+    else:
+        sched_bits = "定时用 %s" % ps.scheduler_short()
+    add("ok", "系统", "%s ｜ %s ｜ 数据在 %s" % (
+        ps.display_system(), sched_bits, cs.home()))
 
     if args.json:
         print(json.dumps({"checks": checks,
@@ -1150,7 +1385,8 @@ def _cron_moodle_job():
     if not os.path.exists(p):
         return None
     try:
-        d = json.load(open(p, encoding="utf-8"))
+        with open(p, encoding="utf-8") as f:
+            d = json.load(f)
     except Exception:
         return None
     jobs = d if isinstance(d, list) else d.get("jobs", d)
@@ -1441,9 +1677,36 @@ def cmd_find(args):
 
 # ── install ────────────────────────────────────────────────────────────────
 def cmd_install(args):
+    """装到助手目录，并把运行环境一并配好（缺 Python 会自己补）。"""
+    import bootstrap
     import harness_install
-    targets = [args.harness] if args.harness else None
-    return harness_install.install(targets=targets, all_harnesses=args.all)
+    names = list(getattr(args, "only", None) or []) or (
+        [getattr(args, "harness", None)] if getattr(args, "harness", None) else None)
+    targets = harness_install._target_dirs(names=names)
+    if getattr(args, "no_env", False):
+        # 不建专属环境：就用现在这个解释器（但版本也得过关）
+        import platform_support as _ps
+        ok, ver, why = bootstrap.probe(_ps.python_exe())
+        if not ok:
+            print("  ❌ 当前解释器不合格：%s" % why)
+            return 1
+        print("  按你的要求不建专属环境，直接用当前解释器：%s（%s）"
+              % (_ps.python_exe(), bootstrap._s(ver)))
+        if not harness_install.install(targets=names, all_harnesses=args.all):
+            return 1
+        for name, path in _ps.write_shims():
+            print("  ✅ %s → %s" % (name, path))
+        return 0
+    ok, lines = bootstrap.bootstrap(explicit=getattr(args, "python", "") or None,
+                                    targets=targets)
+    for line in lines:
+        print("  " + line)
+    print()
+    if not ok:
+        print("  ❌ 没装成功，上面写了卡在哪一步。")
+        return 1
+    print("  ✅ 装好了。开个新终端敲 mkgui 就能打开界面，或敲 mk 看状态。")
+    return 0
 
 
 def cmd_update(args):
@@ -1490,11 +1753,18 @@ HELP = """\
 
   最常用的
     mk                  看现在什么情况
+    mk gui              启动纯白极简桌面工具栏（图形化一键操作）
+    mk quick-setup      极速全自动配置（只给账号密码，自动拉课建 Moodle 文件夹）
+    mk rebind [新路径]   Moodle 文件夹被移动后，快速一键重新绑定
     mk setup            一步步配好（问一块答一块，随时可停）
     mk set 时间 07:00   改一项；不带值就显示当前值
     mk add / mk rm 课名  加课 / 删课（本学期新课一般会自己接上，见 mk new）
     mk new [--yes]      新学期切换：摘上学期的课、接本学期的课（默认只预览）
     mk code             看/查课程代号（Course Code）；--apply 写入，或 mk code 课名 代号 指定
+    mk organize         旧文件归位：看「哪个文件该搬进哪个桶」（只预览，不动文件）
+    mk organize --apply --yes   真的搬（先写清单到 out/，可 mk organize --undo <清单> 搬回）
+    mk buckets          看/改类别桶规则（Textbook/Lecture Slides/…，初始化时定稿）
+    mk buckets --demo   拿典型文件名演示当前规则会判成哪个桶
     mk test             试跑一次（不推送、不写状态）
     mk fresh            立刻完整重扫一次（真跑，不占定时名额）
     mk doctor           体检，哪坏了直接说怎么修
@@ -1522,12 +1792,38 @@ HELP = """\
 
   给 Agent 用
     任何命令加 --json 都能拿到结构化结果
+    mk quick-setup -u <学号> -p <密码> [--json] 极速全自动初始化
     mk setup --list     拿引导式问题清单（JSON）
     mk setup --answers '{"delivery.schedule":"08:30"}'
 
   在聊天里也可以直接说：「配置 moodle」「moodle 状态」「moodle 改推送时间 07:00」
   「moodle 现在重扫一遍」= mk fresh（真跑一次，不占明早的定时名额）
 """
+
+
+def cmd_quick_setup(args):
+    import onboarding
+    # 初始化时就把「类别桶」规则定稿写进配置（用户 2026-10-06 要求：之后 No Agent 自动执行）。
+    # 放最前面：哪怕后面探查失败，规则也已经是他自己的那一份了。
+    try:
+        if cs.ensure_buckets(cs.load_config()) and not args.json:
+            print("  ✅ 已把类别桶规则写进配置（%s）" % cs.config_path())
+    except Exception:
+        pass
+    return onboarding.quick_setup(username=args.user, password=args.password,
+                                  url=args.url, root=args.root,
+                                  as_json=args.json)
+
+
+def cmd_rebind(args):
+    import onboarding
+    return onboarding.rebind_folder(new_root=args.path, as_json=args.json)
+
+
+def cmd_gui(args):
+    import gui
+    gui.launch_gui()
+    return 0
 
 
 def build_parser():
@@ -1546,7 +1842,25 @@ def build_parser():
 
     add("status", cmd_status, "看现在什么情况")
 
+    for name in ("gui", "bar", "toolbar"):
+        add(name, cmd_gui, "启动纯白极简桌面工具栏")
+
+    for name in ("quick-setup", "quick"):
+        sp = add(name, cmd_quick_setup, "极速全自动配置")
+        sp.add_argument("--user", "-u", help="学号 / 用户名")
+        sp.add_argument("--password", "--pass", "-p", help="登录密码")
+        sp.add_argument("--url", help="Moodle 网站（默认厦门大学马来西亚分校）")
+        sp.add_argument("--root", help="课件存放主目录（默认 ~/Moodle）")
+
+    sp = add("rebind", cmd_rebind, "重新绑定或迁移 Moodle 课件主目录")
+    sp.add_argument("path", nargs="?", help="新的 Moodle 文件夹路径（不填则自动寻找）")
+
     sp = add("setup", lambda a: _setup(a), "引导式配置")
+    sp.add_argument("--quick", action="store_true", help="极速模式")
+    sp.add_argument("--user", "-u", help="学号 / 用户名")
+    sp.add_argument("--password", "--pass", "-p", help="登录密码")
+    sp.add_argument("--url", help="Moodle 网站")
+    sp.add_argument("--root", help="课件存放主目录")
     sp.add_argument("--advanced", action="store_true")
     sp.add_argument("--list", action="store_true")
     sp.add_argument("--answers", nargs="?", const="", default=None)
@@ -1578,6 +1892,17 @@ def build_parser():
 
     add("test", cmd_test, "试跑一次")
     add("fresh", cmd_fresh, "立刻完整重扫一次（真跑，不占定时名额）")
+
+    sp = add("buckets", cmd_buckets, "看/改类别桶的判定规则（初始化时定稿）")
+    sp.add_argument("value", nargs="?", help="桶名")
+    sp.add_argument("rest", nargs="*", help="关键词（逗号分隔）")
+    sp.add_argument("--demo", action="store_true", help="拿一批典型文件名演示判定")
+
+    sp = add("organize", cmd_organize, "旧文件归位：把平铺的文件搬进类别桶")
+    sp.add_argument("--apply", action="store_true", help="真的搬（还要加 --yes）")
+    sp.add_argument("--yes", action="store_true", help="确认动手")
+    sp.add_argument("--undo", nargs="?", const="", default=None, help="按清单原路搬回")
+
     add("doctor", cmd_doctor, "体检")
 
     sp = add("find", cmd_find, "在电脑里找文件夹")
@@ -1597,9 +1922,12 @@ def build_parser():
     add("pause", cmd_pause, "暂停推送")
     add("resume", cmd_resume, "恢复推送")
 
-    sp = add("install", cmd_install, "装到助手")
+    sp = add("install", cmd_install, "装到助手（缺环境会自己补齐）")
     sp.add_argument("harness", nargs="?")
     sp.add_argument("--all", action="store_true")
+    sp.add_argument("--only", nargs="*", help="只装这几家（名字见 mk harnesses）")
+    sp.add_argument("--python", default="", help="用你指定的解释器（3.11+）")
+    sp.add_argument("--no-env", action="store_true", help="不建专属环境，就用当前这个解释器")
 
     add("update", cmd_update, "从远端拉取最新代码并同步")
 
@@ -1607,12 +1935,24 @@ def build_parser():
     sp.add_argument("harness", nargs="?")
 
     add("harnesses", cmd_harnesses, "看各助手装在哪")
+    for name in ("mkgui",):
+        add(name, cmd_gui, "启动桌面工具栏（等价 mk gui）")
     add("help", lambda a: (print(HELP), 0)[1], "帮助")
     return p
 
 
 def _setup(args):
     import onboarding
+    try:
+        cs.ensure_buckets(cs.load_config())     # 引导式配置同样在初始化时定稿桶规则
+    except Exception:
+        pass
+    if getattr(args, "quick", False) or getattr(args, "user", None):
+        return onboarding.quick_setup(username=getattr(args, "user", None),
+                                      password=getattr(args, "password", None),
+                                      url=getattr(args, "url", None),
+                                      root=getattr(args, "root", None),
+                                      as_json=getattr(args, "json", False))
     argv = []
     if args.advanced:
         argv.append("--advanced")
@@ -1620,6 +1960,8 @@ def _setup(args):
         argv.append("--list")
     if args.fresh:
         argv.append("--fresh")
+    if getattr(args, "json", False):
+        argv.append("--json")
     if args.answers is not None:
         argv += ["--answers", args.answers]
     return onboarding.main(argv)

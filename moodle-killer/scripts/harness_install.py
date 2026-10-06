@@ -32,30 +32,80 @@ BUNDLE_ITEMS = ["SKILL.md", "scripts", "references", "templates"]
 IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc", "config.yaml", "courses.json",
                                 "out", "*.tmp", ".DS_Store")
 
-# 就这三个标准位置，不再按助手分叉。
-# 下面的 key 只是「这个目录叫什么、谁读它」的标签，**不代表为某个助手做了适配**；
-# 安装流程对所有助手一视同仁（同一个 _copy_bundle，同一份代码）。
-HARNESSES = {
-    "agents": {
-        "label": "共享标准目录",
-        "who": "Codex / Gemini / OpenClaw / OpenCode 等",
-        "global": ["~/.agents/skills"],
-        "project": [".agents/skills"],
-    },
-    "claude": {
-        "label": "Claude Code",
-        "who": "Claude Code",
-        "global": ["~/.claude/skills"],
-        "project": [".claude/skills"],
-    },
-    "hermes": {
-        "label": "Hermes Agent",
-        "who": "Hermes Agent",
-        "global": ["~/.hermes/skills"],
-        "project": [".hermes/skills"],
-    },
+# ── 装到哪：一张声明表，每家按「它自己的规矩」解析 ──────────────────────────
+# 不写死任何一家的路径。每行 = (名字, 显示名, 谁读它, 环境变量, 各家默认位置)。
+# 环境变量优先；没设/空串就退回该家在自己平台上的默认位置。
+# 为什么不写死：用户的助手未必是 Hermes（2026-10-06 用户明确要求）。
+_AGENT_TABLE = (
+    # name,    显示名,            谁读它,                                  环境变量,
+    ("agents", "共享标准目录", "Codex / Gemini / OpenClaw / OpenCode 等", ""),
+    ("claude", "Claude Code", "Claude Code", "CLAUDE_CONFIG_DIR"),
+    ("hermes", "Hermes Agent", "Hermes Agent", "HERMES_HOME"),
+    ("codex", "Codex", "Codex CLI", "CODEX_HOME"),
+    ("gemini", "Gemini CLI", "Gemini CLI", "GEMINI_DIR"),
+)
+
+# 各家「用户级技能目录」的默认位置：{平台: 路径}
+_AGENT_DEFAULTS = {
+    "agents": {"mac": "~/.agents/skills", "linux": "~/.agents/skills",
+               "windows": "~/.agents/skills"},
+    "claude": {"mac": "~/.claude/skills", "linux": "~/.claude/skills",
+               "windows": "~/.claude/skills"},
+    # Hermes 原生 Windows 的 home 是 %LOCALAPPDATA%\hermes（核对 Hermes 源码
+    # hermes_constants._get_platform_default_hermes_home()），不是 ~/.hermes。
+    "hermes": {"mac": "~/.hermes/skills", "linux": "~/.hermes/skills",
+               "windows": "%LOCALAPPDATA%/hermes/skills"},
+    "codex": {"mac": "~/.codex/skills", "linux": "~/.codex/skills",
+              "windows": "~/.codex/skills"},
+    "gemini": {"mac": "~/.gemini/skills", "linux": "~/.gemini/skills",
+               "windows": "~/.gemini/skills"},
 }
+
+# 默认装哪些：维持现在被验证过的那三个，**不引入「探测本机装了哪些助手」这个分支**
+# （独立评审判定那是把简单的事做复杂）。--all 装全表，--only 只装一家。
 PRIMARY_ORDER = ["agents", "claude", "hermes"]
+ALL_AGENTS = [row[0] for row in _AGENT_TABLE]
+
+
+def agent_base(name, project=False):
+    """算出一家助手的技能目录（绝对路径）。
+
+    规则（把这四种边界定死，评审要求可核对）：
+      * 环境变量有值且非空白 → `<环境变量>/skills`
+      * 环境变量为空串/只有空白 → **视为未设置**，走该家平台默认
+      * 路径里的 `~`、`%VAR%`、`$VAR` 一律先展开
+      * 相对路径 → 抛 ValueError（安装目标必须是绝对路径，不猜）
+    """
+    if project:
+        return os.path.join(".%s" % name, "skills") if name != "agents" else ".agents/skills"
+    row = next((r for r in _AGENT_TABLE if r[0] == name), None)
+    if row is None:
+        raise ValueError("不认识的助手：%s（可选：%s）"
+                         % (name, "、".join(ALL_AGENTS)))
+    env_var = row[3]
+    env = (os.environ.get(env_var) or "").strip() if env_var else ""
+    raw = os.path.join(env, "skills") if env else _AGENT_DEFAULTS[name][ps.system()]
+    out = ps.expand_path(raw)
+    if not ps.is_absolute_like(out):
+        raise ValueError("%s 的技能目录算出来不是绝对路径：%r" % (name, out))
+    return out
+
+
+def _hermes_skills_base():
+    """（旧名保留）Hermes 的技能目录 —— 现在统一走 agent_base('hermes')。"""
+    return agent_base("hermes")
+
+
+def _agents_specs(names):
+    return [r for r in _AGENT_TABLE if r[0] in names]
+
+
+HARNESSES = {
+    row[0]: {"label": row[1], "who": row[2], "env": row[3],
+             "global": [agent_base(row[0])],
+             "project": [agent_base(row[0], project=True)]}
+    for row in _AGENT_TABLE
+}
 
 # 早期版本装过、但现在不再作为目标的目录（留在这儿好让安装时顺手清理掉旧副本）。
 # 典型场景：Gemini 把 ~/.agents/skills 当 ~/.gemini/skills 的别名，两处都有会报冲突。
@@ -74,26 +124,30 @@ def detected():
 
 
 def show_table(args=None):
-    """只回答两件事：装到哪了、没读到怎么办。不再列各家助手的路径差异。"""
-    print("\n  技能装在哪（%d 个标准位置）\n" % len(PRIMARY_ORDER))
-    for key in PRIMARY_ORDER:
-        base = HARNESSES[key]["global"][0]
-        here = os.path.join(os.path.expanduser(base), SKILL_NAME)
+    """只回答两件事：装到哪了、没读到怎么办。"""
+    print("\n  技能装在哪（每家按自己的规矩算）\n")
+    for name in ALL_AGENTS:
+        row = HARNESSES[name]
+        here = os.path.join(row["global"][0], SKILL_NAME)
         mark = "✅" if os.path.exists(os.path.join(here, "SKILL.md")) else "·"
-        print("  %s %-46s %s" % (mark, here, HARNESSES[key]["who"]))
+        default = "（默认装）" if name in PRIMARY_ORDER else ""
+        how = ("环境变量 %s 优先" % row["env"]) if row["env"] else "固定位置"
+        print("  %s %-10s %s  %s%s" % (mark, row["label"], here, how, default))
+        print("     %s" % row["who"])
     found = detected()
     if found:
-        print("\n  本机检测到：%s（都能读到上面的共享目录）" % "、".join(found))
-    print("\n  某个助手没读到？不用查文档——直接跟它的 Agent 说：")
+        print("\n  本机检测到这些助手的命令行：%s" % "、".join(found))
+    print("\n  只想装某一家：mk install --only <名字>｜装全表：mk install --all")
+    print("  某个助手没读到？不用查文档——直接跟它的 Agent 说：")
     print("     「把 %s 这个文件夹装成技能」" % SKILL_NAME)
     print("  它自己知道该放哪。装：mk install ｜ 卸：mk uninstall\n")
     return 0
 
 
-def _target_dirs(project=False):
+def _target_dirs(project=False, names=None):
     """要复制的目标目录清单（去重靠 realpath，在 install 里做）。"""
     out = []
-    for key in PRIMARY_ORDER:
+    for key in (names or PRIMARY_ORDER):
         bases = HARNESSES[key]["project"] if project else HARNESSES[key]["global"]
         for b in bases:
             p = os.path.expanduser(b) if b.startswith("~") else b
@@ -168,11 +222,19 @@ def _copy_bundle(dest, src_dir=None):
     return missing
 
 
-def install(targets=None, all_harnesses=False, project=False):
-    """装到 3 个标准位置。`targets` 保留只为兼容旧用法（不再按助手分叉）。"""
+def install(targets=None, all_harnesses=False, project=False, quiet=False, only=None):
+    """装到各个标准位置。返回 True/False（有没有装成功）。
+
+    `targets` / `only`：只装指定的那几家（名字见 ALL_AGENTS）；`all_harnesses=True` 装全表。
+    `quiet=True` 时不打印（给 bootstrap 用，由它统一汇报）。
+    """
+    say = (lambda *a: None) if quiet else print
     cs.init_home()
-    if targets:
-        print("  ℹ️  不再按助手分叉安装，统一装到 %d 个标准位置。" % len(PRIMARY_ORDER))
+    names = list(only or targets or (ALL_AGENTS if all_harnesses else PRIMARY_ORDER))
+    unknown = [n for n in names if n not in HARNESSES]
+    if unknown:
+        say("  ❌ 不认识的助手：%s（可选：%s）" % ("、".join(unknown), "、".join(ALL_AGENTS)))
+        return False
 
     installed_dirs = []
     done_real = set()
@@ -181,50 +243,52 @@ def install(targets=None, all_harnesses=False, project=False):
     # 互相同步，仓库里改的 references/SKILL.md 永远传不出去（scripts 看着像同步了，
     # 其实只是两边都碰巧是新版）。
     src_dir = get_source_dir()
-    for dest in _target_dirs(project=project):
+    for dest in _target_dirs(project=project, names=names):
         real = os.path.realpath(dest)
         if real in done_real:
             continue
         try:
             missing = _copy_bundle(dest, src_dir=src_dir)
             if missing:
-                print("  ❌ %s：复制后缺 %s" % (dest, "、".join(missing)))
+                say("  ❌ %s：复制后缺 %s" % (dest, "、".join(missing)))
                 continue
             done_real.add(real)
             installed_dirs.append(dest)
-            print("  ✅ %s" % dest)
+            say("  ✅ %s" % dest)
         except Exception as e:
-            print("  ❌ %s：%s" % (dest, e))
+            say("  ❌ %s：%s" % (dest, e))
 
     # 顺手清掉旧位置的重复副本：同一技能装在两处，Gemini 会当场报冲突。
     if installed_dirs and not project:
         gone = _prune_other_copies(installed_dirs)
         if gone:
-            print("  🧹 清掉旧位置的重复副本（同一技能两处会让 Gemini 报冲突）：")
+            say("  🧹 清掉旧位置的重复副本（同一技能两处会让 Gemini 报冲突）：")
             for g in gone:
-                print("     - %s" % g)
+                say("     - %s" % g)
 
     if installed_dirs:
         _write_install_json(installed_dirs, src_dir=src_dir)
         shim = _make_shim(installed_dirs[0])
         if shim:
-            print("  ✅ 命令 mk → %s" % shim)
-        print("\n  验证：mk doctor ｜ 或直接 mk status")
-        print("  没读到？跟你的 Agent 说一句：「把 %s 这个文件夹装成技能」，它自己知道放哪。"
-              % SKILL_NAME)
+            say("  ✅ 命令 mk → %s" % shim)
+        say("\n  验证：mk doctor ｜ 或直接 mk status")
+        say("  没读到？跟你的 Agent 说一句：「把 %s 这个文件夹装成技能」，它自己知道放哪。"
+            % SKILL_NAME)
     else:
-        print("\n  ❌ 一个都没装上。看看 references/HARNESSES.md，或让 Agent 自己装。")
-        return 1
-    return 0
+        say("\n  ❌ 一个都没装上。看看 references/HARNESSES.md，或让 Agent 自己装。")
+        return False
+    return True
 
 
-def _write_install_json(dirs, src_dir=None):
+def _write_install_json(dirs, src_dir=None, extra=None):
     info = {
         "skill_dir": str(src_dir or get_source_dir()),
         "harnesses": list(PRIMARY_ORDER),
         "dirs": [str(d) for d in dirs],
         "installed_at": datetime.now().isoformat(timespec="seconds"),
     }
+    for k, v in (extra or {}).items():
+        info[k] = v
     (cs.home() / "install.json").write_text(json.dumps(info, ensure_ascii=False, indent=2),
                                             encoding="utf-8")
 
@@ -241,27 +305,27 @@ def load_install_json():
 
 
 def _make_shim(skill_dir):
-    """生成 mk 命令。指向已安装的副本（仓库删了也能用）。
-    Mac/Linux 是 ~/.local/bin/mk，Windows 是数据目录下 bin\\mk.cmd —— 交给 platform_support。"""
+    """生成快捷入口（`mk` 与 `mkgui`），指向已安装的副本（仓库删了也能用）。
+    Mac/Linux 落在 ~/.local/bin，Windows 落在数据目录下的 bin —— 交给 platform_support。"""
     target = os.path.join(skill_dir, "scripts", "mk.py")
     if not os.path.exists(target):
         return None
     try:
-        shim = ps.write_shim(target)
+        pairs = ps.write_shims(script_py=target)
     except Exception as e:
-        print("  ⚠️  mk 命令没装上：%s" % e)
+        print("  ⚠️  快捷命令没装上：%s" % e)
         return None
     ok, msg = ps.ensure_on_path()
     if not ok:
         print("  ℹ️  %s" % msg)
-    return str(shim)
+    return "、".join("%s → %s" % (n, p) for n, p in pairs)
 
 
 def uninstall(harness=None):
-    """卸掉 3 个标准位置（含历史位置），配置和数据不动。"""
+    """卸掉各标准位置（含历史位置），配置和数据不动。"""
     removed = []
     bases = []
-    for key in PRIMARY_ORDER:
+    for key in ALL_AGENTS:
         bases.extend(HARNESSES[key]["global"])
         bases.extend(HARNESSES[key]["project"])
     bases.extend(LEGACY_DIRS)
@@ -273,7 +337,8 @@ def uninstall(harness=None):
                 removed.append(p)
             except Exception:
                 pass
-    for shim in (ps.bin_dir() / "mk", ps.bin_dir() / "mk.cmd"):
+    for name in ps.shim_names():
+        shim = ps.shim_path(name)
         if shim.exists():
             try:
                 shim.unlink()
@@ -285,11 +350,24 @@ def uninstall(harness=None):
 
 
 def main(argv):
-    if not argv or argv[0] in ("--list", "list", "harnesses"):
+    argv = list(argv)
+    names = None
+    if "--all" in argv:
+        argv.remove("--all")
+        names = list(ALL_AGENTS)
+    for flag in ("--only", "-a"):
+        if flag in argv:
+            i = argv.index(flag)
+            names = [x for x in argv[i + 1:] if not x.startswith("-")] or None
+            argv = argv[:i]
+            break
+    if not argv and names is None:
         return show_table()
-    if argv[0] == "--project":
-        return install(project=True)
-    return install(targets=argv)
+    if names is None and argv and argv[0] in ("--list", "list", "harnesses"):
+        return show_table()
+    if names is None and argv and argv[0] == "--project":
+        return 0 if install(project=True) else 1
+    return 0 if install(targets=(None if names else argv), only=names) else 1
 
 
 if __name__ == "__main__":

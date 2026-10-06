@@ -46,10 +46,45 @@
 | `download.folder_template` | `{code} {name}` | **课程文件夹**怎么命名。字段：`{code}` `{name}` `{teacher}` `{semester}` `{shortname}` `{fullname}`（见下表）。用 `mk folder` 看/改，`mk folder --apply` 把现有文件夹改成这个规则 |
 | `download.root` | `~/School` | 下载根目录。**不知道填哪就 `mk find`** —— 它扫一遍你电脑，列编号让你挑 |
 | `download.per_course` | `true` | 每门课一个子文件夹 |
-| `download.by_type` | `false` | **高级**：课内再按文件类型分一层 |
+| `download.by_type` | `false` | **高级**：老式的「按文件类型分层」（`organize=flat` 时才用得上） |
+| `download.organize` | `bucket` | **课内文件怎么编排**：`bucket` = 按类别桶归档（默认）｜`flat` = 全部平铺在课程目录（老行为） |
+| `download.buckets` | 见下 | **类别桶与关键词**（初始化时定稿，之后扫描纯脚本跑）。顺序即优先级：先命中的桶赢 |
+| `download.bucket_fallback` | `Other` | 关键词都判不出时进哪个桶 |
+| `download.assign_attachments` | `true` | 下载作业页上老师挂的附件（题目/模板）→ 进类别桶 |
+| `download.link_crawl` | `true` | 抓取「链接」活动指向的云盘共享目录（SharePoint/OneDrive）→ 进类别桶 |
+| `download.link_max_depth` / `link_max_files` / `link_max_seconds` | `4` / `200` / `60` | **高级**：云盘递归层数 / 单链接文件数 / 单链接秒数上限（超了本轮先停、下轮续抓） |
+| `download.link_crawl_interval_hours` | `20` | **高级**：同一链接多久内不重复列目录（防 `mk test` + `mk fresh` 连跑翻倍消耗） |
 | `download.naming` | `default` | 落地文件怎么命名：`default` / `plain` / `original` / `custom`（见下） |
 | `download.name_template` | `{code}-{name}` | 只有 `naming=custom` 时生效；可用字段见下 |
-| `download.type_map` | 见下 | **高级**：类型关键词表 |
+| `download.type_map` | 见下 | **高级**：老式类型关键词表（`organize=flat` 时用） |
+
+### 类别桶（`download.organize` + `download.buckets`）
+
+老师的 Moodle **不像 Teams 那样预置目录**，所以手动规定一套桶。用 `mk buckets` 看现状、
+`mk buckets --demo` 看典型文件判到哪、`mk buckets "Exercise" "exercise,习题,作业"` 改关键词。
+
+落点 = **`桶/来源名/`**；来源名与桶名重复时不再套那一层（`Lecture Notes` 不会变成
+`Lecture Notes/Lecture Notes (2026/09)/`）。默认七个桶：
+
+| 桶 | 默认关键词（可改可加） |
+|---|---|
+| `Textbook` | textbook、book、教材、参考书、读物、电子书 |
+| `Lecture Slides` | slide、slides、幻灯片、课件、ppt |
+| `Exercise` | exercise、tutorial、homework、assignment、problem、solution、answer、习题、练习、作业、答案、解答 |
+| `Project` | project、项目、课题、coursework、report、报告、论文 |
+| `Lecture Notes` | note、notes、笔记、讲义、handout、chapter、chap、章节 |
+| `Presentation` | presentation、beamer、演示、答辩、演讲、seminar、poster |
+| `Other` | 兜底：判不出来的一律进这里 |
+
+**初始化时定稿**（用户要求「之后 No Agent 自动执行」）：装好之后跑一次 `mk buckets`，
+对着你**真实课程的已下载文件**看有没有判错的，有就补关键词；定稿后每次扫描纯脚本跑。
+
+**Teams 侧不走这套**：那边原样复用 OneDrive 已有的目录结构（`teams_sync` 按源相对路径复制）。
+
+**旧文件归位**：`mk organize` 按同一套规则把平铺的老文件搬进桶 —— 默认只预览，
+`mk organize --apply --yes` 才搬（先写清单含 sha256 → 同卷原子移动 → 搬后核哈希），
+`mk organize --undo <清单>` 原路搬回。
+
 
 ### 文件命名（`download.naming`）
 
@@ -85,7 +120,7 @@ mk set 命名模板 "{code}-{date}-{name}"     # → MAT203-20260929-Animals.txt
 mk set 命名模板 "{code}_{type}_{name}"      # → MAT203_Slides_Lecture-1.pdf
 ```
 
-规则保证两件事：**同名不同内容不互相覆盖**（自动排 `-2`、`-3`），**重跑同一个文件不产生副本**（内容一样就复用原名）。
+规则保证两件事：**同名不同内容不互相覆盖**（新版另存成带时间戳的文件，如 `MAT203-Animals (2026-10-02).txt`；同一时间戳再来一份排 `-2`、`-3`），**重跑同一个文件不产生副本**（内容一样就复用原名）。**你手动改过的文件永远不会被覆盖** —— 老师/官方的新版会作为带时间戳的新文件落在旁边。
 模板写错、课程代号缺了、渲染为空 —— 一律退回原文件名，绝不因为命名规则丢文件。
 
 
@@ -123,7 +158,7 @@ Other:      []      # 兜底
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `advanced.verify_strict` | `true` | 校验不过就不推（关掉=带病推送，不建议） |
+| `advanced.verify_strict` | `true` | 结构性校验不过就不推（登录/缺课/来源不可用）。逐文件的 `⚠` 警告不受影响 —— 报告照发 |
 | `advanced.keep_days` | `30` | 状态文件保留天数，0 = 永久 |
 | `advanced.paused` | `false` | 暂停推送（脚本照跑，不推） |
 | `completion.mark_done` | `true` | 真跑时把下载成功的活动勾成 Moodle 的 Done（保持课程进度条）。永不取消，只勾 |

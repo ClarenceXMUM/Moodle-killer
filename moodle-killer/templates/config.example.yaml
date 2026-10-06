@@ -41,7 +41,27 @@ delivery:
 download:
   root: ~/School                  # 根目录
   per_course: true                # 每门课一个子文件夹
-  by_type: false                  # 高级：课内再按文件类型分（Assignment/Slides/Textbook/Other）
+  # 课内怎么编排（2026-10-06 起的新默认）
+  #   bucket = 按类别桶归档：教材/讲义/习题各归各的（推荐）
+  #   flat   = 全部平铺在课程目录（老行为）
+  organize: bucket
+  # 类别桶与关键词：**顺序就是优先级**（先命中的桶赢）。
+  # 初始化时用 `mk buckets` 对着你真实的课程文件校准，之后扫描纯脚本跑、不再需要 Agent。
+  # Teams 同步过来的文件不走这套 —— 那边原样复用 OneDrive 自己的目录结构。
+  buckets:
+    Textbook: [textbook, book, 教材, 参考书, 读物, 电子书]
+    Lecture Slides: [slide, slides, 幻灯片, 课件, ppt]
+    Exercise: [exercise, tutorial, homework, assignment, problem, solution, answer,
+               习题, 练习, 作业, 答案, 解答]
+    Project: [project, 项目, 课题, coursework, report, 报告, 论文]
+    Lecture Notes: [note, notes, 笔记, 讲义, handout, chapter, chap, 章节]
+    Presentation: [presentation, beamer, 演示, 答辩, 演讲, seminar, poster]
+    Other: []                     # 兜底桶：判不出来的一律进这里
+  bucket_fallback: Other
+  # 另外两个课件来源
+  assign_attachments: true        # 作业页上老师挂的附件（题目/模板）也下
+  link_crawl: true                # 「链接」活动指向的云盘共享目录也抓（见 references/LINK-CRAWL.md）
+  by_type: false                  # 高级：老式的按类型分层（organize=flat 时才用得上）
   type_map:                       # 高级：类型关键词（by_type 打开后才用）
     Assignment: [assignment, homework, 作业, tutorial]
     Slides: [slide, lecture, chapter, 笔记]

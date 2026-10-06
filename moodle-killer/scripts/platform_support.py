@@ -22,6 +22,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ENV_PLATFORM = "MOODLE_KILLER_PLATFORM"
@@ -132,12 +133,12 @@ def home() -> Path:
 def default_download_root() -> str:
     """下载根目录的默认值——按各系统习惯给，用户回车即用。
 
-    Mac/Linux：`~/School`（家目录下直接一个，短）
-    Windows：  `~/Documents/School`（Windows 用户不习惯往家目录根上放东西）
+    Mac/Linux：`~/Moodle`（家目录下直观清晰）
+    Windows：  `~/Documents/Moodle`（Windows 用户习惯放 Documents）
     """
     if is_windows():
-        return os.path.join(os.path.expanduser("~"), "Documents", "School")
-    return os.path.expanduser("~/School")
+        return os.path.join(os.path.expanduser("~"), "Documents", "Moodle")
+    return os.path.expanduser("~/Moodle")
 
 
 def path_example() -> str:
@@ -203,37 +204,135 @@ def bin_dir() -> Path:
 
 
 def shim_name() -> str:
-    return "mk.cmd" if is_windows() else "mk"
+    return shim_filename("mk")
 
 
-def shim_path() -> Path:
-    return bin_dir() / shim_name()
+def shim_names() -> tuple:
+    """要生成的快捷入口名。`mk` 是总入口，`mkgui` 是「直接把界面拉起来」那一个。"""
+    return ("mk", "mkgui")
 
 
-def write_shim(script_py: str) -> Path:
-    """生成 mk 快捷命令（Windows 是 .cmd，其他是带执行位的脚本）。"""
+def shim_filename(name: str) -> str:
+    return ("%s.cmd" % name) if is_windows() else name
+
+
+def shim_path(name: str = "mk") -> Path:
+    return bin_dir() / shim_filename(name)
+
+
+def write_shim(script_py: str, name: str = "mk", py: str = "", args=()) -> Path:
+    """生成一个快捷命令。
+
+    * `name="mk"`   → 总入口（照旧）
+    * `name="mkgui"` → 等价于 `mk gui`：装完之后开个终端敲 mkgui 就能把界面拉起来
+    * `py` 显式指定解释器（默认用当前这个）。安装时会传「专属环境里的解释器」，
+      这样快捷命令不再依赖系统自带那份 Python。
+    """
     d = bin_dir()
     d.mkdir(parents=True, exist_ok=True)
-    py = python_exe()
+    py = str(py or python_exe())
+    suffix = " ".join('"%s"' % a for a in args)
     if is_windows():
-        p = d / "mk.cmd"
-        p.write_text(
-            "@echo off\r\n"
-            "rem Moodle-killer 快捷命令（由 mk install 生成）\r\n"
-            "\"%s\" \"%s\" %%*\r\n" % (py, script_py),
-            encoding="utf-8", newline="")
+        p = d / shim_filename(name)
+        # 这里必须用 open(newline="")，不能用 Path.write_text(..., newline=...)：
+        # 后者是 Python 3.10 才加的形参，而本项目声明支持 3.9（Windows 上 3.9 很常见），
+        # 用它会直接 TypeError → Windows 上 `mk` 命令生不出来（2026-10-06 实测抓到）。
+        with open(str(p), "w", encoding="utf-8", newline="") as f:
+            f.write(
+                "@echo off\r\n"
+                "rem Moodle-killer 快捷命令（由 mk install 生成）\r\n"
+                "\"%s\" \"%s\"%s %%*\r\n" % (py, script_py, (" " + suffix) if suffix else ""))
         return p
-    p = d / "mk"
+    p = d / shim_filename(name)
     p.write_text(
         "#!/bin/sh\n"
         "# Moodle-killer 快捷命令（由 mk install 生成）\n"
-        "exec \"%s\" \"%s\" \"$@\"\n" % (py, script_py),
+        "exec \"%s\" \"%s\"%s \"$@\"\n" % (py, script_py, (" " + suffix) if suffix else ""),
         encoding="utf-8")
     try:
         os.chmod(str(p), 0o755)
     except OSError:
         pass
     return p
+
+
+def write_shims(py: str = "", script_py: str = ""):
+    """写全部快捷入口，返回 [(名字, 路径), ...]。"""
+    script_py = script_py or str(_mk_py())
+    out = []
+    out.append(("mk", write_shim(script_py, name="mk", py=py)))
+    out.append(("mkgui", write_shim(script_py, name="mkgui", py=py, args=("gui",))))
+    return out
+
+
+def _mk_py() -> Path:
+    return Path(__file__).resolve().parent / "mk.py"
+
+
+# ── 桌面入口（双击就能开界面）─────────────────────────────────────────────
+def desktop_dir() -> Path:
+    h = os.path.expanduser("~")
+    if is_windows():
+        for cand in (os.path.join(h, "OneDrive", "Desktop"),
+                     os.path.join(h, "OneDrive", "桌面"),
+                     os.path.join(h, "Desktop"), os.path.join(h, "桌面")):
+            if os.path.isdir(cand):
+                return Path(cand)
+        return Path(h) / "Desktop"
+    return Path(h) / "Desktop"
+
+
+def desktop_shortcut(prefer_gui: bool = True, py: str = ""):
+    """在桌面放一个「双击就打开界面」的入口。失败不阻断安装，只回一句说明。
+
+    为什么值得做：对不熟命令行的同学，「桌面上有个图标」比「开终端敲一句」友好得多。
+    `py` 传安装时那个专属环境的解释器；不传就退回当前这个（别让桌面入口指着旧解释器）。
+    """
+    target_widget = _mk_py()
+    py = str(py or python_exe())
+    if is_windows():
+        # 有 pythonw 就用它：双击不弹黑框
+        cand = Path(py).parent / "pythonw.exe"
+        launcher = str(cand) if cand.exists() else py
+        link = desktop_dir() / "Moodle-killer.lnk"
+        ps_script = (
+            "$W=New-Object -ComObject WScript.Shell; "
+            "$s=$W.CreateShortcut('%s'); "
+            "$s.TargetPath='%s'; $s.Arguments='\"%s\" gui'; "
+            "$s.WorkingDirectory='%s'; $s.IconLocation='%s'; $s.Save()"
+            % (str(link).replace("'", "''"), launcher.replace("'", "''"),
+               str(target_widget).replace("'", "''"),
+               str(target_widget.parent).replace("'", "''"),
+               launcher.replace("'", "''")))
+        try:
+            r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive",
+                                "-Command", ps_script],
+                               capture_output=True, text=True, timeout=60)
+            if r.returncode == 0 and link.exists():
+                return "桌面入口：%s（双击就打开界面）" % link
+            return "ℹ️  桌面入口没建成（不影响使用）。手动做法：右键 mkgui.cmd → 发送到 → 桌面快捷方式"
+        except Exception as e:
+            return "ℹ️  桌面入口没建成（%s，不影响使用）。手动做法：右键 mkgui.cmd → 发送到 → 桌面快捷方式" % e
+    if is_mac():
+        p = desktop_dir() / "Moodle-killer.command"
+        try:
+            p.write_text("#!/bin/sh\nexec \"%s\" \"%s\" gui\n" % (py, target_widget),
+                         encoding="utf-8")
+            os.chmod(str(p), 0o755)
+            return ("桌面入口：%s（在访达里双击即可；macOS 首次可能提示「未验证的开发者」，"
+                    "右键 → 打开 → 打开 一次即可）" % p)
+        except Exception as e:
+            return "ℹ️  桌面入口没建成（%s，不影响使用）。手动做法：终端里敲 mkgui" % e
+    p = desktop_dir() / "moodle-killer.desktop"
+    try:
+        p.write_text("[Desktop Entry]\nType=Application\nName=Moodle-killer\n"
+                     "Exec=\"%s\" \"%s\" gui\nTerminal=false\n" % (py, target_widget),
+                     encoding="utf-8")
+        os.chmod(str(p), 0o755)
+        return "桌面入口：%s" % p
+    except Exception as e:
+        return "ℹ️  桌面入口没建成（%s，不影响使用）。手动做法：终端里敲 mkgui" % e
+
 
 
 def path_contains(d) -> bool:
@@ -511,7 +610,7 @@ def scheduler_status() -> tuple:
                 return "ok", "已挂 Windows 计划任务（%s）" % "、".join(hits), ""
             return "warn", "没挂计划任务", "mk schedule auto"
         except Exception:
-            return "warn", "查不到计划任务（schtasks 不可用）", "mk schedule taskscheduler"
+            return "warn", "查不到计划任务（schtasks 不可用）", "mk schedule schtasks"
     if _cron_has_job():
         return "ok", "已写进 crontab", ""
     return "warn", "没挂定时器", "mk schedule auto"
@@ -519,6 +618,131 @@ def scheduler_status() -> tuple:
 
 def manual_hint() -> str:
     return "mk test"
+
+
+# ── 定时任务：快照 / 恢复（回滚时要用）─────────────────────────────────────
+def _host_scheduler_jobs() -> list:
+    """把「宿主平台自己的定时任务」里跟本项目有关的条目记下来（只读，不写）。
+
+    用户真实在用的调度源常常是宿主 Agent 的定时任务（如 Hermes cron），而不是
+    launchd / crontab / 任务计划程序。这里只做**记录**：那份数据由宿主自己管，
+    我们不越权改写；恢复时只核对与报告。
+    """
+    import json as _json
+    out = []
+    for cand in (os.path.expanduser("~/.hermes/cron/jobs.json"),):
+        try:
+            if not os.path.exists(cand):
+                continue
+            data = _json.loads(open(cand, encoding="utf-8").read())
+            jobs = data if isinstance(data, list) else (
+                data.get("jobs") if isinstance(data.get("jobs"), list) else list(data.values()))
+            for j in jobs:
+                blob = _json.dumps(j, ensure_ascii=False).lower()
+                if "moodle" in blob:
+                    out.append({"source": cand, "id": j.get("id"), "name": j.get("name"),
+                                "schedule": j.get("schedule"), "enabled": j.get("enabled"),
+                                "deliver": j.get("deliver")})
+        except Exception:
+            continue
+    return out
+
+
+def scheduler_snapshot() -> dict:
+    """当前定时任务的完整定义（回滚时必须能原样恢复，所以内容要够重建）。"""
+    snap = {"kind": scheduler_kind(), "at_host": _host_scheduler_jobs(),
+            "launchd": None, "crontab": None, "schtasks": []}
+    if is_mac():
+        p = launchd_plist_path()
+        if p.exists():
+            try:
+                snap["launchd"] = {"path": str(p),
+                                   "content": p.read_text(encoding="utf-8")}
+            except Exception as e:
+                snap["launchd"] = {"path": str(p), "error": str(e)}
+    if is_windows():
+        try:
+            out = subprocess.run(["schtasks", "/Query", "/FO", "CSV", "/NH"],
+                                 capture_output=True, text=True, timeout=60).stdout
+            for line in out.splitlines():
+                if "MoodleKiller-" not in line:
+                    continue
+                name = line.split(",")[0].strip('" ')
+                xml = subprocess.run(["schtasks", "/Query", "/TN", name, "/XML"],
+                                     capture_output=True, text=True, timeout=60).stdout
+                snap["schtasks"].append({"name": name, "xml": xml})
+        except Exception:
+            pass
+    try:
+        cur = subprocess.run(["crontab", "-l"], capture_output=True, text=True).stdout
+        snap["crontab"] = [ln for ln in cur.splitlines() if "moodle_prep.py" in ln]
+    except Exception:
+        snap["crontab"] = []
+    return snap
+
+
+def scheduler_restore(snap) -> tuple:
+    """按快照把定时任务恢复回去。返回 (是否成功, 说明)。"""
+    if not isinstance(snap, dict):
+        return False, "快照格式不对"
+    msgs, ok_all = [], True
+    try:
+        if is_mac():
+            want = snap.get("launchd")
+            cur = launchd_plist_path()
+            if isinstance(want, dict) and want.get("content"):
+                cur.parent.mkdir(parents=True, exist_ok=True)
+                cur.write_text(want["content"], encoding="utf-8")
+                subprocess.run(["launchctl", "unload", str(cur)], capture_output=True)
+                r = subprocess.run(["launchctl", "load", str(cur)], capture_output=True, text=True)
+                ok_all = ok_all and r.returncode == 0
+                msgs.append("launchd 已按快照恢复" if r.returncode == 0
+                            else "launchd 恢复失败：%s" % (r.stderr or "").strip()[:120])
+            elif cur.exists():
+                subprocess.run(["launchctl", "unload", str(cur)], capture_output=True)
+                cur.unlink()
+                msgs.append("原来没有 launchd 定时，已清掉")
+            else:
+                msgs.append("原来没有 launchd 定时，无需恢复")
+
+        if is_windows():
+            for item in (snap.get("schtasks") or []):
+                if not item.get("xml"):
+                    continue
+                fd, tmp = tempfile.mkstemp(suffix=".xml")
+                os.close(fd)
+                with open(tmp, "w", encoding="utf-16") as f:
+                    f.write(item["xml"])
+                r = subprocess.run(["schtasks", "/Create", "/F", "/TN", item["name"], "/XML", tmp],
+                                   capture_output=True, text=True, timeout=60)
+                os.unlink(tmp)
+                ok_all = ok_all and r.returncode == 0
+                msgs.append("%s 已按快照恢复" % item["name"] if r.returncode == 0
+                            else "%s 恢复失败：%s" % (item["name"], (r.stderr or "").strip()[:120]))
+
+        want_cron = snap.get("crontab") or []
+        try:
+            cur = subprocess.run(["crontab", "-l"], capture_output=True, text=True).stdout
+        except Exception:
+            cur = ""
+        keep = [ln for ln in cur.splitlines() if "moodle_prep.py" not in ln]
+        lines = [ln for ln in keep if ln.strip()] + list(want_cron)
+        if lines != [ln for ln in cur.splitlines() if ln.strip()]:
+            r = subprocess.run(["crontab", "-"], input="\n".join(lines) + "\n",
+                               capture_output=True, text=True)
+            ok_all = ok_all and r.returncode == 0
+            msgs.append("crontab 已按快照恢复" if r.returncode == 0 else "crontab 恢复失败")
+        else:
+            msgs.append("crontab 无需恢复")
+
+        host = snap.get("at_host") or []
+        if host:
+            msgs.append("宿主平台的定时任务（%d 条）不由本工具改写，只作记录：%s"
+                        % (len(host), "、".join(str(h.get("name") or h.get("id")) for h in host)))
+    except Exception as e:
+        return False, "恢复定时任务时出错：%s" % e
+    return ok_all, "；".join(msgs) or "无需恢复"
+
 
 
 # ── 本地通知 ───────────────────────────────────────────────────────────────

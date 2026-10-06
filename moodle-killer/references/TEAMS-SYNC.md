@@ -46,4 +46,6 @@ python3 moodle-killer/scripts/teams_sync.py --dry-run --json
 python3 moodle-killer/scripts/teams_sync.py --json
 ```
 
-后续由 `moodle_prep.py` 定时扫描；Teams 来源可单独运行，也可与 Moodle 文件一起进入输出和推送流程。`mk setup` 的 8 块仅配置 Moodle；仅用 Teams 时无需填写 Moodle 账号或选 Moodle 课程。`mk status` 会列出本地 Teams 来源。一次新增很多文件时，推送按行数限制显示部分条目，并提示剩余数量；完整列表保存在 `out/all_signals.txt`。脚本用 SHA-256 检查变化；只在复制并验证成功后记录状态。目标位置已有不同文件或本地改动时会报错并保留目标文件。OneDrive 文件按需下载时，首次扫描可能需要等待本地客户端取回内容。来源路径不可用或复制失败会作为校验失败显示，不会当作“无新内容”。
+后续由 `moodle_prep.py` 定时扫描；Teams 来源可单独运行，也可与 Moodle 文件一起进入输出和推送流程。`mk setup` 的 8 块仅配置 Moodle；仅用 Teams 时无需填写 Moodle 账号或选 Moodle 课程。`mk status` 会列出本地 Teams 来源。一次新增很多文件时，推送按行数限制显示部分条目，并提示剩余数量；完整列表保存在 `out/all_signals.txt`。脚本用 SHA-256 检查变化；只在复制并验证成功后记录状态。目标位置已有不同文件或本地改动时**永不覆盖**：来源那一版会另存成**带时间戳的新文件**（如 `… Template (2026-09-26).pdf`，时间戳取来源文件的修改日期），本地那份一个字都不动，推送里照常报一行（`… 已同步（来源新版，你本地那份没动）`），`verify_report.txt` 里另有 `另存新版: …`。OneDrive 文件按需下载时，首次扫描可能需要等待本地客户端取回内容 —— 遇到文件被占（`[Errno 11] Resource deadlock avoided`）脚本会退避重试，仍失败也只记一条 `⚠`（不记状态、下轮重试），**不会**当作「无新内容」，也**不再**压制整轮推送。只有结构性失败（来源路径不可用、复制器读不到配置）才会显示为校验失败 `❌`。
+
+**Teams 侧不套「类别桶」**（2026-10-06 用户定）：Moodle 那边因为老师不预置目录，才手动规定类别桶；Teams 团队文件本来就分好文件夹了，所以**原样复用 OneDrive 的目录结构**——复制时按源相对路径落盘（代码里就是 `dest_folder / src.relative_to(root)`）。两边规矩不同是对的，别去「统一」它。

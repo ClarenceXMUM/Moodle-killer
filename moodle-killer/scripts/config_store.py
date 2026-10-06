@@ -64,7 +64,33 @@ DEFAULTS = {
     "download": {
         "root": "",                     # 空 = 用本系统的习惯位置（见 platform_support.default_download_root）
         "per_course": True,
-        "by_type": False,               # 高级：按文件类型再分一层
+        "by_type": False,               # 高级：老的按类型分层（organize=flat 时才用得上）
+        # ── 课内怎么编排（2026-10-06 用户定）────────────────────────────────
+        # 老师的 Moodle 不像 Teams 那样预置好目录，所以**手动规定**一套类别桶：
+        # 所有文件按关键词归进桶，落点 = 桶/来源名/（来源名与桶名重复时不再套一层）。
+        # 判定规则在初始化时定稿写进配置，之后纯脚本执行、不再经 Agent。
+        # Teams 侧不走这套：那边原样复用 OneDrive 已有的目录结构（teams_sync 负责）。
+        "organize": "bucket",           # bucket（默认）| flat
+        # 顺序就是优先级：**先命中的桶赢**。所以「意图最强」的桶放前面 ——
+        # `习题解答 Chapter 5.pdf` 该进 Exercise，而不是被 `chapter` 拉去 Lecture Notes。
+        # 想调优先级：改这里的顺序（或用 mk buckets 调关键词）。
+        "buckets": {
+            "Textbook": ["textbook", "book", "教材", "参考书", "读物", "电子书"],
+            "Lecture Slides": ["slide", "slides", "幻灯片", "课件", "ppt"],
+            "Exercise": ["exercise", "tutorial", "homework", "assignment", "problem", "solution",
+                         "answer", "习题", "练习", "作业", "答案", "解答"],
+            "Project": ["project", "项目", "课题", "coursework", "report", "报告", "论文"],
+            "Lecture Notes": ["note", "notes", "笔记", "讲义", "handout", "chapter", "chap", "章节"],
+            "Presentation": ["presentation", "beamer", "演示", "答辩", "演讲", "seminar", "poster"],
+            "Other": [],                # 关键词判不出来的一律进这里；可以自己加词
+        },
+        "bucket_fallback": "Other",     # 上面都判不出时进哪个桶
+        "assign_attachments": True,     # 下载作业页上老师挂的附件（题目/模板）
+        "link_crawl": True,             # 抓取「链接」活动指向的云盘共享目录（SharePoint/OneDrive）
+        "link_max_depth": 4,            # 云盘递归层数上限
+        "link_max_files": 200,          # 单个云盘链接每轮最多取几个文件
+        "link_max_seconds": 60,         # 单个云盘链接每轮最多花几秒
+        "link_crawl_interval_hours": 20,  # 同一链接多久内不重复抓（防 test+fresh 连跑翻倍）
         "naming": "default",            # default|plain|original|custom（见 moodle_client.build_filename）
         "name_template": "{code}-{name}",   # 仅 custom 用；default 等价于这个模板
         "folder_template": "{code} {name}",  # 课程文件夹怎么命名（字段见 FOLDER_FIELDS）
@@ -113,6 +139,19 @@ KEY_META = {
     "download.root": dict(label="下载根目录", type="path", example=ps.path_example()),
     "download.per_course": dict(label="每门课一个文件夹", type="bool"),
     "download.by_type": dict(label="按文件类型再分文件夹（高级）", type="bool", advanced=True),
+    "download.organize": dict(label="课内文件怎么编排", type="choice",
+                              choices=["bucket", "flat"],
+                              example="bucket = 按类别桶分（教材/讲义/习题…，默认）｜flat = 全部平铺"),
+    "download.buckets": dict(label="类别桶与关键词（初始化时定稿）", type="str",
+                             example="mk buckets 看现状 ｜ mk buckets \"Exercise\" \"exercise,习题,作业\""),
+    "download.bucket_fallback": dict(label="判不出类别时进哪个桶", type="str", example="Other"),
+    "download.assign_attachments": dict(label="下载作业上的附件（题目/模板）", type="bool", advanced=True),
+    "download.link_crawl": dict(label="抓取链接里的云盘文件（OneDrive/SharePoint）", type="bool"),
+    "download.link_max_depth": dict(label="云盘递归层数上限（高级）", type="int", advanced=True),
+    "download.link_max_files": dict(label="单个云盘链接每轮最多取几个文件（高级）", type="int", advanced=True),
+    "download.link_max_seconds": dict(label="单个云盘链接每轮最多花几秒（高级）", type="int", advanced=True),
+    "download.link_crawl_interval_hours": dict(label="同一云盘链接多久内不重复抓（高级）", type="int",
+                                               advanced=True),
     "download.naming": dict(label="下载文件怎么命名", type="choice",
                             choices=["default", "plain", "original", "custom"],
                             example="mk set 命名 默认 ｜ mk set 命名 custom ｜ mk set 命名模板 \"{code}-{date}-{name}\""),
@@ -144,6 +183,13 @@ KEY_ALIASES = {
     "folder": "download.root", "下载目录": "download.root", "目录": "download.root",
     "下载到": "download.root", "root": "download.root",
     "bytype": "download.by_type", "分类": "download.by_type", "按类型": "download.by_type",
+    "organize": "download.organize", "编排": "download.organize", "文件编排": "download.organize",
+    "整理": "download.organize", "平铺": "download.organize", "落点": "download.organize",
+    "buckets": "download.buckets", "桶": "download.buckets", "类别": "download.buckets",
+    "分类规则": "download.buckets", "关键词": "download.buckets",
+    "assign": "download.assign_attachments", "作业附件": "download.assign_attachments",
+    "linkcrawl": "download.link_crawl", "云盘": "download.link_crawl",
+    "云盘抓取": "download.link_crawl", "抓链接": "download.link_crawl",
     "naming": "download.naming", "命名": "download.naming", "自动命名": "download.naming",
     "文件名": "download.naming", "文件命名": "download.naming", "怎么命名": "download.naming",
     "template": "download.name_template", "name_template": "download.name_template",
@@ -260,6 +306,36 @@ def state_path(course_id) -> Path:
 
 
 # ── 读写 ───────────────────────────────────────────────────────────────────
+def ensure_buckets(cfg=None) -> bool:
+    """把「类别桶」规则**写进用户的配置文件**（初始化时定稿）。
+
+    为什么非写不可（用户 2026-10-06 明确要求，独立验收也点到这条）：
+    规则只活在代码的 DEFAULTS 里时，以后升级改了默认关键词，**会静默改变你已经下好的
+    文件的归类**；而用户要的是「初始化时就写好这个判断，后面直接用」——
+    写进他的配置，才是他自己的、看得见、改得动、也不会被升级偷偷改的那一份。
+
+    返回 True 表示这次真的写入了（第一次初始化）；已经是写好的就返回 False、不动文件。
+    """
+    cfg = cfg if cfg is not None else load_config()
+    raw = {}
+    try:
+        if yaml is not None:
+            with open(config_path(), encoding="utf-8") as f:
+                raw = yaml.safe_load(f) or {}
+    except Exception:
+        raw = {}
+    dl = raw.get("download") if isinstance(raw.get("download"), dict) else {}
+    if isinstance((dl or {}).get("buckets"), dict) and (dl or {}).get("buckets"):
+        return False                                   # 已经写好了 → 一个字都不动
+    out = _deep_merge(DEFAULTS, cfg)                    # 默认值打底，用户已有设置优先
+    set_path(out, "download.buckets", get_path(cfg, "download.buckets") or DEFAULTS["download"]["buckets"])
+    set_path(out, "download.bucket_fallback",
+             get_path(cfg, "download.bucket_fallback") or "Other")
+    set_path(out, "download.organize", get_path(cfg, "download.organize") or "bucket")
+    save_config(out)
+    return True
+
+
 def _deep_merge(base, override):
     out = copy.deepcopy(base)
     for k, v in (override or {}).items():
@@ -422,6 +498,48 @@ def check_folder_template(tpl):
         raise ValueError("模板里至少要有一个能区分课程的字段（{code} / {name} / {shortname} / {fullname}），"
                          "否则所有课会挤进同一个文件夹")
     return tpl
+
+
+# ── 同名新版的落地命名（Moodle 下载与 Teams/OneDrive 同步共用同一条规则）──────
+VERSION_STAMP_FMT = "%Y-%m-%d"
+
+
+def version_stamp(when=None):
+    """新版另存时用的时间戳（默认今天，格式 2026-10-02）。"""
+    if when is None:
+        from datetime import datetime
+        when = datetime.now()
+    return when.strftime(VERSION_STAMP_FMT)
+
+
+def version_name(path, stamp):
+    """带时间戳的版本名（纯命名，不看磁盘）：`Foo (2026-09-26).pdf`。"""
+    base, ext = os.path.splitext(str(path))
+    return "%s (%s)%s" % (base, stamp, ext)
+
+
+def versioned_path(path, stamp, taken=()):
+    """同一个名字出现了**不同内容**的新版 → 另存成带时间戳的新文件，绝不覆盖已有的。
+
+    返回第一个还没被占用的名字：`Foo (2026-09-26).pdf`；被占了就 `… (2026-09-26)-2.pdf`。
+    `taken` 是本轮已经决定要写的路径（磁盘上还没有，但也要避开）。
+    想判断「这一版是不是已经另存过」用 `version_name()`（纯名字），别用这个 —— 它会
+    跳过已存在的文件，拿它比对会误判成「还没存过」而重复存一份。
+
+    用户的规矩（2026-10-02 定）：**「我在里面改文件」是正常的事**，所以
+    ① 本地那份永远不动；② 来源的新版多出一个带时间戳的文件 —— 两个版本都在
+    文件管理器里看得见、分得清，用户自己就能管。
+    """
+    busy = {os.path.normpath(str(t)) for t in taken or ()}
+    cand = version_name(path, stamp)
+    if not os.path.exists(cand) and os.path.normpath(cand) not in busy:
+        return cand
+    base, ext = os.path.splitext(cand)
+    for i in range(2, 100):
+        more = "%s-%d%s" % (base, i, ext)
+        if not os.path.exists(more) and os.path.normpath(more) not in busy:
+            return more
+    return cand
 
 
 def render_folder_name(entry, template=None, cfg=None):

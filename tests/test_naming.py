@@ -114,12 +114,22 @@ class UniquePathTest(unittest.TestCase):
         Path(fp).write_bytes(b"same")
         self.assertEqual(mc.unique_path(fp, b"same"), fp)
 
-    def test_different_content_gets_suffix(self):
+    def test_different_content_gets_a_stamped_version(self):
+        """同名不同内容 → 新版另存成带时间戳的文件（用户改过的那份不动）。"""
         fp = os.path.join(self.tmp.name, "MAT203-Animals.txt")
         Path(fp).write_bytes(b"first")
-        self.assertEqual(mc.unique_path(fp, b"second"), os.path.join(self.tmp.name, "MAT203-Animals-2.txt"))
-        Path(os.path.join(self.tmp.name, "MAT203-Animals-2.txt")).write_bytes(b"second")
-        self.assertEqual(mc.unique_path(fp, b"third"), os.path.join(self.tmp.name, "MAT203-Animals-3.txt"))
+        self.assertEqual(mc.unique_path(fp, b"second", stamp="2026-10-02"),
+                         os.path.join(self.tmp.name, "MAT203-Animals (2026-10-02).txt"))
+        Path(os.path.join(self.tmp.name, "MAT203-Animals (2026-10-02).txt")).write_bytes(b"second")
+        self.assertEqual(mc.unique_path(fp, b"third", stamp="2026-10-02"),
+                         os.path.join(self.tmp.name, "MAT203-Animals (2026-10-02)-2.txt"))
+        self.assertEqual(Path(fp).read_bytes(), b"first")
+
+    def test_stamp_defaults_to_today(self):
+        fp = os.path.join(self.tmp.name, "MAT203-Animals.txt")
+        Path(fp).write_bytes(b"first")
+        got = mc.unique_path(fp, b"second")
+        self.assertEqual(os.path.basename(got), "MAT203-Animals (%s).txt" % cs.version_stamp())
 
     def test_missing_file_keeps_name(self):
         fp = os.path.join(self.tmp.name, "new.txt")
