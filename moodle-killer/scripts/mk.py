@@ -966,6 +966,25 @@ def cmd_buckets(args):
             return 2
         words = [w.strip() for w in str(getattr(args, "rest", None) and
                                        " ".join(args.rest) or "").split(",") if w.strip()]
+        course_arg = str(getattr(args, "course", None) or "").strip()
+        if course_arg:
+            # 按课程配：只对这门课生效，绝不污染别的课
+            # （实测需要它的例子：`MAT211` 的 group / permutation 只对抽象代数有意义）
+            rules = dict(cs.bucket_rules_by_course(cfg) or {})
+            entry = dict(rules.get(course_arg) or {}) if isinstance(rules.get(course_arg), dict) else {}
+            entry[bucket] = words
+            rules[course_arg] = entry
+            cs.set_path(cfg, "download.bucket_rules_by_course", rules)
+            cs.save_config(cfg)
+            known = set()
+            for _ck, _centry in (cs.load_courses() or {}).items():
+                known.update(x.lower() for x in cs.course_refs(_centry, _ck))
+            if known and course_arg.lower() not in known:
+                warn("没找到叫「%s」的课（照样写进去了；已登记的是：%s）"
+                     % (course_arg, "、".join(sorted(known))[:120]))
+            ok("「%s」这门课的桶「%s」→ %s（只对这门课生效）"
+               % (course_arg, bucket, "、".join(words) if words else "（暂时没有关键词）"))
+            return 0
         rules = dict(cs.get_path(cfg, "download.buckets") or {})
         rules[bucket] = words
         cs.set_path(cfg, "download.buckets", rules)
@@ -990,6 +1009,13 @@ def cmd_buckets(args):
     print(_c("90", "\n  类别桶与关键词（**初始化时定稿**，之后扫描纯脚本跑，不再需要 Agent）："))
     for bucket, kws in rules.items():
         print("    %-16s %s" % (bucket, "、".join(kws) if kws else "（兜底桶，没有关键词）"))
+    per_course = cs.bucket_rules_by_course(cfg)
+    if per_course:
+        print(_c("1", "\n  按课程追加的关键词（只对那门课生效）："))
+        for course, bucket_map in per_course.items():
+            for bucket, kws in (bucket_map or {}).items():
+                print("    %-12s %-14s %s" % (course, bucket, "、".join(kws or []) or "（空）"))
+    print(_c("90", "\n  只给某门课加词：mk buckets --course MAT211 \"Lecture Notes\" \"group,permutation\""))
 
     courses = cs.load_courses()
     rows = []
@@ -1008,7 +1034,7 @@ def cmd_buckets(args):
                 info = {"folder": head.strip(), "filename": tail.strip(), "name": text}
             else:
                 info = {"name": text}
-            sub = mc.placement_subdir(str(rkey), info, cfg)
+            sub = mc.placement_subdir(str(rkey), info, cfg, course=cs.course_refs(entry, _key))
             if sub:
                 rows.append((entry.get("name") or "", text, sub))
     if rows:
@@ -1060,6 +1086,17 @@ def cmd_organize(args):
     if not courses:
         warn("还没盯任何课（mk add 之后再来）")
         return 0
+    # 「谁放的」登记（幂等）：把以前那次归位的清单变成证据 —— 有了它，老师下次更新
+    # 同一份文件才会走「就地更新」而不是多出一份（用户 2026-10-13 的要求）。
+    # ⚠️ 必须在 plan 之前做：先登记再算清单，否则清单里看到的还是「认不出是谁放的」。
+    try:
+        seed = og.seed_from_manifest(courses, cfg)
+        if seed.get("recorded"):
+            ok("顺带登记了 %d 个文件的归属（以后老师更新它们就按「就地更新」处理）"
+               % seed["recorded"])
+    except Exception as exc:
+        print(_c("90", "  归属登记跳过：%s" % exc))
+
     items = og.plan(courses, cfg)
     counts = og.summarize(items)
     todo = [it for it in items if it["status"] == "待搬"]
@@ -1072,10 +1109,16 @@ def cmd_organize(args):
         cs.get_path(cfg, "download.organize") or "bucket",
         "按类别桶分（教材/讲义/习题…）" if (cs.get_path(cfg, "download.organize")
                                           or "bucket") != "flat" else "全部平铺")))
-    print(_c("90", "  待搬 %d ｜ 已在位 %d ｜ 跳过 %d"
-             % (counts.get("待搬", 0), counts.get("已在位", 0), counts.get("跳过", 0))))
+    print(_c("90", "  待搬 %d ｜ 已在位 %d ｜ 你放的 %d ｜ 跳过 %d"
+             % (counts.get("待搬", 0), counts.get("已在位", 0),
+                counts.get("你放的", 0), counts.get("跳过", 0))))
+    if counts.get("你放的"):
+        print(_c("90", "  「你放的」= 你自己摆的位置，工具永不搬回去（报告里逐条列出）"))
     if not todo:
-        ok("不用搬：能认出来的文件都已经在各自的桶里了。")
+        ok("不用搬：没有需要搬的文件。")
+        if counts.get("你放的"):
+            print(_c("90", "  其中 %d 个是你自己摆的位置（工具一个都没动）；逐条看：mk organize --json"
+                     % counts["你放的"]))
         return 0
     view = og.bucket_view(todo)
     if view:
@@ -1297,6 +1340,21 @@ def cmd_doctor(args):
                 "跑 mk buckets 看规则、mk organize 看清单（都只预览），确认后 mk organize --apply --yes")
         else:
             add("ok", "课内编排", detail + "，没有待归位的旧文件")
+
+    # 归属记忆：老师更新时是「就地换一份」还是「多出一份」，全看这张表
+    try:
+        import organize as _og
+        st = _og.ownership_stats(courses)
+        watch = cs.get_path(cfg, "download.update_watch")
+        watch_txt = "、".join(watch) if isinstance(watch, (list, tuple)) and watch else "关"
+        if st["files"]:
+            add("ok", "归属记忆", "我们下的 %d 个（老师更新就地换）｜你放的 %d 个（永不自动搬）"
+                                  "｜更新体检：%s" % (st["tool"], st["user"], watch_txt))
+        else:
+            add("ok", "归属记忆", "还没有记录（第一次真跑或 mk organize 之后就有了）"
+                                  "｜更新体检：%s" % watch_txt)
+    except Exception as exc:
+        add("warn", "归属记忆", "读不出来：%s" % exc)
 
     # 8 通道
     ch = str(cs.get_path(cfg, "delivery.channel") or "")
@@ -1896,6 +1954,7 @@ def build_parser():
     sp = add("buckets", cmd_buckets, "看/改类别桶的判定规则（初始化时定稿）")
     sp.add_argument("value", nargs="?", help="桶名")
     sp.add_argument("rest", nargs="*", help="关键词（逗号分隔）")
+    sp.add_argument("--course", help="只给这门课加词（写课程代号，如 MAT211）")
     sp.add_argument("--demo", action="store_true", help="拿一批典型文件名演示判定")
 
     sp = add("organize", cmd_organize, "旧文件归位：把平铺的文件搬进类别桶")

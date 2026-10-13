@@ -75,8 +75,15 @@ DEFAULTS = {
         # `习题解答 Chapter 5.pdf` 该进 Exercise，而不是被 `chapter` 拉去 Lecture Notes。
         # 想调优先级：改这里的顺序（或用 mk buckets 调关键词）。
         "buckets": {
+            # General 放最前：课程信息/大纲这类是「门面文件」，判定词很专，
+            # 不会去抢别的桶的活（2026-10-13 用户要求：「Others 里有很多是 course
+            # information，这个应该有一个类别叫做 general」）。
+            # ⚠️ 别往里加 `general` / `outline` / `guideline` 这种泛词：
+            #    实测会误伤 `Generalized Functions.pdf`、抢走 `Project Guidelines.pdf`。
+            "General": ["course information", "course info", "course outline", "syllabus",
+                        "课程信息", "课程大纲", "教学大纲", "大纲", "须知"],
             "Textbook": ["textbook", "book", "教材", "参考书", "读物", "电子书"],
-            "Lecture Slides": ["slide", "slides", "幻灯片", "课件", "ppt"],
+            "Lecture Slides": ["slide", "slides", "幻灯片", "课件", "ppt", "module"],
             "Exercise": ["exercise", "tutorial", "homework", "assignment", "problem", "solution",
                          "answer", "习题", "练习", "作业", "答案", "解答"],
             "Project": ["project", "项目", "课题", "coursework", "report", "报告", "论文"],
@@ -85,6 +92,17 @@ DEFAULTS = {
             "Other": [],                # 关键词判不出来的一律进这里；可以自己加词
         },
         "bucket_fallback": "Other",     # 上面都判不出时进哪个桶
+        # 按课程追加关键词（真机需求：有些词只对某门课有意义，放进全局会误伤别课）。
+        # 形如 {"MAT211": {"Lecture Notes": ["group", "permutation"]}}；键写课程代号
+        # （也认课程全名 / courses.json 的键），**精确匹配**，不做模糊猜测。
+        "bucket_rules_by_course": {},
+        # ── 更新与认领（2026-10-13 用户要求：老师传新版要「就地更新」，不要多出一份）──
+        # 老师改过名字或换了内容时：只要**本地那份不是用户亲手改过的**，就原地更新成一份；
+        # 用户改过的永远保留两份（来源新版另存带来源日期）。
+        "update_check": True,           # 真跑时对下面这些桶里的已知文件做一次「更新体检」
+        "update_watch": ["Lecture Notes", "Lecture Slides"],
+        "update_check_max": 200,        # 每轮最多体检几个文件（拿不到大小的不算）
+        "adopt_existing": True,         # 认得出文件夹里手工下载的已有文件 → 不重复下载
         "assign_attachments": True,     # 下载作业页上老师挂的附件（题目/模板）
         "link_crawl": True,             # 抓取「链接」活动指向的云盘共享目录（SharePoint/OneDrive）
         "link_max_depth": 4,            # 云盘递归层数上限
@@ -145,6 +163,8 @@ KEY_META = {
     "download.buckets": dict(label="类别桶与关键词（初始化时定稿）", type="str",
                              example="mk buckets 看现状 ｜ mk buckets \"Exercise\" \"exercise,习题,作业\""),
     "download.bucket_fallback": dict(label="判不出类别时进哪个桶", type="str", example="Other"),
+    "download.bucket_rules_by_course": dict(label="按课程追加的归类关键词", type="str",
+                                            example="mk buckets --course MAT211 \"Lecture Notes\" \"group,permutation\""),
     "download.assign_attachments": dict(label="下载作业上的附件（题目/模板）", type="bool", advanced=True),
     "download.link_crawl": dict(label="抓取链接里的云盘文件（OneDrive/SharePoint）", type="bool"),
     "download.link_max_depth": dict(label="云盘递归层数上限（高级）", type="int", advanced=True),
@@ -306,15 +326,71 @@ def state_path(course_id) -> Path:
 
 
 # ── 读写 ───────────────────────────────────────────────────────────────────
+# 上一版（2026-10-06 定稿）的默认关键词。只用来判断一件事：某个桶的关键词是不是
+# **原封不动的默认值** —— 只有这种桶才允许在升级时补上后来新增的默认词（如 module）。
+# 用户自己改过词的桶一律保留原样（这条是 2026-09-29 定的铁律）。
+PREV_DEFAULT_BUCKETS = {
+    "Textbook": ["textbook", "book", "教材", "参考书", "读物", "电子书"],
+    "Lecture Slides": ["slide", "slides", "幻灯片", "课件", "ppt"],
+    "Exercise": ["exercise", "tutorial", "homework", "assignment", "problem", "solution",
+                 "answer", "习题", "练习", "作业", "答案", "解答"],
+    "Project": ["project", "项目", "课题", "coursework", "report", "报告", "论文"],
+    "Lecture Notes": ["note", "notes", "笔记", "讲义", "handout", "chapter", "chap", "章节"],
+    "Presentation": ["presentation", "beamer", "演示", "答辩", "演讲", "seminar", "poster"],
+    "Other": [],
+}
+
+
+def migrate_bucket_rules(rules, fallback="Other"):
+    """桶规则的**加法迁移**：补上缺失的新桶、只给「没被改过」的桶补新默认词。
+
+    为什么需要它（2026-10-13）：用户要一个「General」类别装课程信息/大纲，还要
+    `module` 进课件桶；可规则是**初始化时已经写进他配置**的那一份，直接重写就会
+    动到他自己调过的关键词（2026-09-29 的教训）。
+
+    返回 (新规则, 是否变化)：
+      - 整份规则跟我们默认的桶名完全不沾边（他自己起的一套）→ **一个字都不动**
+      - 某个桶的关键词 != 上一版默认 → 认定他改过 → 保留原样
+      - 缺失的桶 → 补上：`General` 固定插到最前，其余插在兜底桶之前
+    """
+    defaults = DEFAULTS["download"]["buckets"]
+    if not isinstance(rules, dict) or not rules:
+        return {k: list(v) for k, v in defaults.items()}, True
+    names = [str(k) for k in rules]
+    if not (set(names) & set(defaults)):
+        return rules, False                       # 完全自定义的一套 → 不碰
+    out = {}
+    missing = [b for b in defaults if b not in names]
+    head = [b for b in missing if b == "General"]
+    tail = [b for b in missing if b != "General" and b != fallback]
+    for bucket in head:
+        out[bucket] = list(defaults[bucket])
+    for name, kws in rules.items():
+        name = str(name)
+        if name == fallback:
+            for bucket in tail:                   # 兜底桶之前把缺的补齐
+                out[bucket] = list(defaults[bucket])
+        if name in defaults and list(kws or []) == PREV_DEFAULT_BUCKETS.get(name, []):
+            out[name] = list(defaults[name])      # 没改过 → 升到新默认（补上新词）
+        else:
+            out[name] = list(kws) if isinstance(kws, (list, tuple)) else kws
+    if fallback not in out:                       # 配置里连兜底桶都没有
+        for bucket in tail:
+            out[bucket] = list(defaults[bucket])
+        out[fallback] = []
+    return out, out != rules
+
+
 def ensure_buckets(cfg=None) -> bool:
-    """把「类别桶」规则**写进用户的配置文件**（初始化时定稿）。
+    """把「类别桶」规则**写进用户的配置文件**（初始化时定稿），之后只做加法迁移。
 
     为什么非写不可（用户 2026-10-06 明确要求，独立验收也点到这条）：
     规则只活在代码的 DEFAULTS 里时，以后升级改了默认关键词，**会静默改变你已经下好的
     文件的归类**；而用户要的是「初始化时就写好这个判断，后面直接用」——
     写进他的配置，才是他自己的、看得见、改得动、也不会被升级偷偷改的那一份。
 
-    返回 True 表示这次真的写入了（第一次初始化）；已经是写好的就返回 False、不动文件。
+    返回 True 表示这次真的写入了（第一次初始化，或做了加法迁移）；不需要动就返回 False、
+    一个字都不改。
     """
     cfg = cfg if cfg is not None else load_config()
     raw = {}
@@ -325,13 +401,21 @@ def ensure_buckets(cfg=None) -> bool:
     except Exception:
         raw = {}
     dl = raw.get("download") if isinstance(raw.get("download"), dict) else {}
-    if isinstance((dl or {}).get("buckets"), dict) and (dl or {}).get("buckets"):
-        return False                                   # 已经写好了 → 一个字都不动
-    out = _deep_merge(DEFAULTS, cfg)                    # 默认值打底，用户已有设置优先
-    set_path(out, "download.buckets", get_path(cfg, "download.buckets") or DEFAULTS["download"]["buckets"])
-    set_path(out, "download.bucket_fallback",
-             get_path(cfg, "download.bucket_fallback") or "Other")
-    set_path(out, "download.organize", get_path(cfg, "download.organize") or "bucket")
+    have = (dl or {}).get("buckets") if isinstance((dl or {}).get("buckets"), dict) else None
+    if not have:
+        out = _deep_merge(DEFAULTS, cfg)                    # 默认值打底，用户已有设置优先
+        set_path(out, "download.buckets", DEFAULTS["download"]["buckets"])
+        set_path(out, "download.bucket_fallback",
+                 get_path(cfg, "download.bucket_fallback") or "Other")
+        set_path(out, "download.organize", get_path(cfg, "download.organize") or "bucket")
+        save_config(out)
+        return True
+    merged, changed = migrate_bucket_rules(
+        have, fallback=str((dl or {}).get("bucket_fallback") or "Other"))
+    if not changed:
+        return False                                       # 已经是最新的 → 一个字都不动
+    out = _deep_merge(DEFAULTS, cfg)
+    set_path(out, "download.buckets", merged)
     save_config(out)
     return True
 
@@ -414,6 +498,41 @@ def course_key(name, cid=None):
     key = "".join(ch if (ch.isalnum() or ch in "_-") else "_" for ch in (name or "").lower())
     key = key.strip("_")[:24]
     return key or ("course%s" % (cid or "x"))
+
+
+# ── 按课程追加关键词（一门课的专属词不该污染别的课）─────────────────────────
+def bucket_rules_by_course(cfg=None):
+    """读「按课程追加的归类关键词」；配置坏了当空处理（绝不因此乱放文件）。"""
+    cfg = cfg if cfg is not None else load_config()
+    raw = get_path(cfg, "download.bucket_rules_by_course")
+    return raw if isinstance(raw, dict) else {}
+
+
+def course_refs(entry, key=None):
+    """一门课的身份标识列表（代号 / 课名 / courses.json 的键 / 短名）。
+
+    按课程配关键词时用**精确匹配**这些标识 —— 不做模糊包含，
+    否则「MAT20」这种半截字会把别的课也一起改掉。
+    """
+    entry = entry or {}
+    refs = [entry.get("code"), entry.get("name"), key, entry.get("shortname")]
+    return [str(r).strip() for r in refs if str(r or "").strip()]
+
+
+def course_rule_extra(cfg=None, course=None):
+    """挑出这门课的额外关键词：`{桶名: [词…]}`；没有就返回空。
+
+    `course` 可以是一个标识，也可以是标识列表（扫描/归位时手上正好有代码与课名）。
+    """
+    refs = {str(c).strip().lower()
+            for c in ([course] if isinstance(course, str) else list(course or []))
+            if str(c or "").strip()}
+    if not refs:
+        return {}
+    for key, rules in bucket_rules_by_course(cfg).items():
+        if str(key).strip().lower() in refs and isinstance(rules, dict):
+            return rules
+    return {}
 
 
 # ── 课程文件夹怎么命名 ─────────────────────────────────────────────────────

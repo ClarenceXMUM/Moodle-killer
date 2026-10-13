@@ -313,6 +313,8 @@ def collect(scanner, courses, cfg, do_download=True):
     items, unclassified = [], []
     scan_ok, scan_expect, notes, warnings = [], [], [], []
     versioned_saves = []
+    adopted_saves = []
+    updated_saves = []
     notif_count = 0
 
     notifs = scanner.check_notifications() if scanner is not None else []
@@ -328,6 +330,19 @@ def collect(scanner, courses, cfg, do_download=True):
                           "course": "通知", "title": n})
 
     active_courses = [(key, info) for key, info in courses.items() if not info.get("mute")]
+
+    # 一次性迁移（幂等）：把以前那次归位的清单变成「这个是工具放的」的证据 ——
+    # 有了它，老师下次更新同一份文件才会走「就地更新」而不是多出一份。
+    # 只在真跑时写；没有清单（新装的人）就什么都不做。
+    if do_download and courses:
+        try:
+            import organize as og
+            seed = og.seed_from_manifest(courses, cfg)
+            if seed.get("recorded"):
+                print("   🗂 登记了 %d 个文件的归属（以后老师更新它们就按「就地更新」处理）"
+                      % seed["recorded"])
+        except Exception as exc:                       # 迁移出错绝不拖垮扫描
+            print("   ⚠ 归属登记跳过：%s" % exc, file=sys.stderr)
 
     def _scan_one(k, inf):
         cname = inf.get("name", k)
@@ -387,6 +402,27 @@ def collect(scanner, courses, cfg, do_download=True):
             items.append({"bucket": "NEW_ACTIVITY",
                           "text": "[新活动] %s: %s %s" % (name, kind, info.get("name", "")),
                           "course": name, "title": info.get("name", "")})
+        # 认领：文件夹里已经有等价的一份（别人手工下的）→ 不重复下载，汇总成一行
+        adopted = r.get("adopted") or []
+        if adopted:
+            unverified = sum(1 for a in adopted if not a.get("verified"))
+            tail = "，其中 %d 个没拿到来源大小、按名字认的" % unverified if unverified else ""
+            items.append({"bucket": "DOWNLOAD",
+                          "text": "[已存在] %s: %d 个文件已经在文件夹里（没重复下载）%s"
+                                  % (name, len(adopted), tail),
+                          "course": name, "title": "已存在"})
+            adopted_saves.extend("%s: %s" % (name, a.get("file") or "") for a in adopted)
+        # 更新：老师换了内容 → 就地更新成一份（不是新文件）
+        for upd in (r.get("updated") or []):
+            if not isinstance(upd, dict):
+                continue
+            shown = upd.get("file") or upd.get("relpath") or upd.get("name") or ""
+            if upd.get("renamed"):
+                text = "[更新] %s: %s 已更新（老师改了名，旧版已留档）" % (name, shown)
+            else:
+                text = "[更新] %s: %s 已更新（老师换了新内容）" % (name, shown)
+            items.append({"bucket": "DOWNLOAD", "text": text, "course": name, "title": shown})
+            updated_saves.append("%s: %s" % (name, shown))
         for a_id, a in r.get("assignments", {}).items():
             aname = a.get("name", "作业")
             due = (a.get("due") or "").strip()
@@ -440,6 +476,17 @@ def collect(scanner, courses, cfg, do_download=True):
             items.append({"bucket": "DOWNLOAD",
                           "text": "[新文件] %s: %s %s" % (name, fname, tail),
                           "course": name, "title": fname})
+        # 老师改了名/换了内容 → 就地更新成一份（不再多一个新的出来）
+        for item in result.get("updated") or []:
+            if not isinstance(item, dict):
+                continue
+            fname = item.get("file", "")
+            if item.get("renamed"):
+                text = "[更新] %s: %s 已更新（老师改了名，旧版已留档）" % (name, fname)
+            else:
+                text = "[更新] %s: %s 已更新（老师换了新内容）" % (name, fname)
+            items.append({"bucket": "DOWNLOAD", "text": text, "course": name, "title": fname})
+            updated_saves.append("%s: %s" % (name, fname))
         # 本地被用户改过、来源又有新版 → 新版另存成带时间戳的文件（本地那份没动）
         for fname in result.get("versioned") or []:
             tail = "已同步（来源新版，你本地那份没动）" if do_download else "（试跑：未同步）"
@@ -470,6 +517,8 @@ def collect(scanner, courses, cfg, do_download=True):
         "missing": sorted(set(scan_expect) - set(scan_ok)),
         "notifications": notif_count, "notes": notes, "warnings": warnings,
         "versioned": versioned_saves,
+        "updated": updated_saves,
+        "adopted": adopted_saves,
         "source_label": source_label,
         "completion": completion,
     }

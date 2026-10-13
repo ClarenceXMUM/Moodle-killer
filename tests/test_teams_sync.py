@@ -41,8 +41,15 @@ class TeamsSyncTests(unittest.TestCase):
         self.assertFalse((self.dst / "Student Folders").exists())
         self.assertEqual(ts.scan_source("MAT201", self.info)["new_files"], [])
         (self.src / "02 General" / "Course Information.pdf").write_bytes(b"%PDF-updated")
-        self.assertEqual(len(ts.scan_source("MAT201", self.info)["new_files"]), 1)
+        # 老师换了内容、而本地这份是我们写下的 → **就地更新成一份**，报「更新」不报「新文件」
+        # （用户 2026-10-13：「把它更新成更新逻辑，而不是直接多一个新的出来」）
+        third = ts.scan_source("MAT201", self.info)
+        self.assertEqual(third["new_files"], [])
+        self.assertEqual(len(third["updated"]), 1)
+        self.assertEqual(third["updated"][0]["renamed"], False)
         self.assertEqual(target.read_bytes(), b"%PDF-updated")
+        self.assertEqual(sorted(p.name for p in (self.dst / "Course Information").iterdir()),
+                         ["Course Information.pdf"])          # 夹子里始终只有一份
 
     def test_dry_run_writes_nothing_but_the_real_scan_saves_a_version(self):
         folder = self.dst / "Course Information"

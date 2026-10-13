@@ -63,7 +63,7 @@ class BucketTests(IsolatedTest):
             "数学建模 论文.pdf": "Project",
             "Mathematical Analysis Beamer Presentation Template.pdf": "Presentation",
             "Group Presentation.pptx": "Presentation",
-            "Course-Information.pdf": "Other",
+            "Course-Information.pdf": "General",
         }
         for name, want in cases.items():
             with self.subTest(name=name):
@@ -105,7 +105,7 @@ class PlacementTests(IsolatedTest):
         return mc.placement_subdir(key, info, self.cfg)
 
     def test_plain_resource_goes_into_bucket(self):
-        self.assertEqual(self.sub("741073", {"name": "Course-Information"}), "Other")
+        self.assertEqual(self.sub("741073", {"name": "Course-Information"}), "General")
         self.assertEqual(self.sub("742873", {"name": "Chap 1 Notes"}), "Lecture Notes")
 
     def test_folder_keeps_source_layer_unless_it_repeats_bucket(self):
@@ -453,7 +453,7 @@ class OrganizeTests(IsolatedTest):
         self.assertEqual(rel["MAT301-4-1.jpg"], os.path.join("Lecture Notes",
                                                              "Notes on Chapter 4 in 2025"))
         self.assertEqual(rel["Animals.txt"], os.path.join("Other", "Dataset"))
-        self.assertEqual(rel["MAT301-Course-Information.pdf"], "Other")
+        self.assertEqual(rel["MAT301-Course-Information.pdf"], "General")
 
     def test_apply_moves_writes_manifest_and_verifies_hashes(self):
         items = self.plan()
