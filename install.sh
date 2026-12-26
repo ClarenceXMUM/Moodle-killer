@@ -35,13 +35,15 @@ esac
 WANT_PY=""
 DRY=0
 CLI_ONLY=0
+GUI=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) DRY=1 ;;
     --cli-only) CLI_ONLY=1 ;;
+    --gui) GUI=1 ;;
     --python) shift; WANT_PY="${1:-}" ;;
     --python=*) WANT_PY="${1#--python=}" ;;
-    *) die "不认识的参数：$1（可用：--dry-run / --cli-only / --python <路径>）" ;;
+    *) die "不认识的参数：$1（可用：--dry-run / --cli-only / --gui / --python <路径>）" ;;
   esac
   shift
 done
@@ -104,11 +106,15 @@ fi
 say ""
 say "== 2/3 安装本地应用（含运行环境）=="
 if [ "$CLI_ONLY" = "1" ]; then set -- --cli-only; fi
+if [ "$GUI" = "1" ]; then
+  set -- "$@" --gui
+  if [ -n "$WANT_PY" ]; then set -- "$@" --python "$PY"; fi
+fi
 "$PY" "$SCRIPTS/mk.py" install "$@" || die "安装失败。上面的输出写了卡在哪一步；修好后重跑 ./install.sh"
 
 say ""
 say "== 3/3 下一步 =="
-say "  mkgui        打开桌面工具栏（点按钮就能用）"
+say "  mkgui        打开桌面工具栏，选择「登录 Moodle」"
 say "  mk           看现在什么情况"
 say "  mk login     在你自己的终端登录 Moodle"
 say "  mk test      试跑一次（不推送）"

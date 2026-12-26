@@ -13,14 +13,14 @@ from __future__ import annotations
 
 import json
 import os
-import platform
-import re
+from queue import Empty, SimpleQueue
 import shutil
 import subprocess
 import sys
 import threading
 import tkinter as tk
 from datetime import datetime
+from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 # 确保能载入同目录下的模块
@@ -30,7 +30,6 @@ if HERE not in sys.path:
 
 import config_store as cs
 import onboarding
-import platform_support as ps
 
 # ── 现代纯白配色方案 ────────────────────────────────────────────────────────
 COLOR_BG = "#FFFFFF"            # 纯白背景
@@ -46,6 +45,48 @@ COLOR_WARNING = "#F59E0B"       # 暖橙色（历史/警告）
 COLOR_BTN_BG = "#F1F5F9"        # 默认药丸按钮底色
 COLOR_BTN_HOVER = "#E2E8F0"     # 按钮悬停底色
 FONT_FAMILY = "SF Pro Display" if sys.platform == "darwin" else ("Segoe UI" if os.name == "nt" else "Helvetica")
+
+
+def _run_in_background(window, work, done):
+    """只在桌面线程更新窗口。"""
+    results = SimpleQueue()
+
+    def worker():
+        try:
+            results.put(work())
+        except Exception as exc:
+            results.put((False, {"error": f"执行失败（{type(exc).__name__}）。"}))
+
+    def poll():
+        try:
+            success, result = results.get_nowait()
+        except Empty:
+            window.after(80, poll)
+            return
+        done(success, result)
+
+    threading.Thread(target=worker, daemon=True).start()
+    window.after(80, poll)
+
+
+def _console_python():
+    python = Path(sys.executable)
+    return python.with_name("python.exe") if python.name.lower() == "pythonw.exe" else python
+
+
+def _run_command(args, *, input_text=None, expect_json=True, timeout=None):
+    options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    result = subprocess.run([str(_console_python()), os.path.join(HERE, "mk.py"), *args],
+                            input=input_text, capture_output=True, encoding="utf-8",
+                            errors="replace", env=env, timeout=timeout, **options)
+    if not expect_json:
+        return result.returncode == 0, {"message": result.stdout.strip() or result.stderr.strip()}
+    try:
+        payload = json.loads(result.stdout)
+    except ValueError:
+        return False, {"error": "没有收到完整结果，请检查网络或重新打开 MKGUI。"}
+    return result.returncode == 0, payload
 
 
 def get_courses_parent_dir(cfg=None, courses=None) -> str:
@@ -212,15 +253,15 @@ class SemesterCoursesWindow(tk.Toplevel):
 
     def fetch_from_moodle(self):
         """后台连接 Moodle 拉取最新开课情况。"""
+        self.btn_fetch.configure(text="正在连接 Moodle...", bg=COLOR_BTN_HOVER)
+        self.status_tip.configure(text="正在获取课程...")
+
         def worker():
-            self.btn_fetch.configure(text="正在连接 Moodle...", bg=COLOR_BTN_HOVER)
-            self.status_tip.configure(text="正在分析在读课程与学期归档...")
             try:
                 from moodle_client import MoodleClient, resolve_course_code
                 client = MoodleClient()
                 if not client.login():
-                    self.after(0, lambda: self._on_fetch_error("登录 Moodle 失败，请检查账号密码。"))
-                    return
+                    return False, {"error": "登录 Moodle 失败，请检查账号或登录方式。"}
 
                 found = client.discover_courses()
                 timeline = client.courses_timeline()
@@ -276,11 +317,17 @@ class SemesterCoursesWindow(tk.Toplevel):
                             "is_current": True
                         })
 
-                self.after(0, lambda: self._on_fetch_success(all_items))
-            except Exception as e:
-                self.after(0, lambda: self._on_fetch_error(f"拉取课程异常: {e}"))
+                return True, {"items": all_items}
+            except (SystemExit, ValueError) as exc:
+                return False, {"error": str(exc)}
 
-        threading.Thread(target=worker, daemon=True).start()
+        def done(success, result):
+            if success:
+                self._on_fetch_success(result["items"])
+            else:
+                self._on_fetch_error(result["error"])
+
+        _run_in_background(self, worker, done)
 
     def _on_fetch_success(self, items):
         self.btn_fetch.configure(text="🔄 从 Moodle 获取最新开课列表", bg=COLOR_BTN_BG)
@@ -384,15 +431,17 @@ class SemesterCoursesWindow(tk.Toplevel):
                 new_courses[key] = old_c
             else:
                 dropped_names.append(old_c.get("name") or key)
+                cs.ignore_course(old_c.get("id"))
 
         # 检查新勾选上的课
         for cid in selected_ids:
             c = self.course_meta.get(cid)
             if not c:
                 continue
-            key = c["name"].lower()
-            key = "".join(ch if (ch.isalnum() or ch in "_-") else "_" for ch in key)
-            key = key.strip("_")[:24] or ("course%s" % cid)
+            cs.unignore_course(c["id"])
+            key = cs.course_key(c["name"], c["id"])
+            if key in new_courses and str(new_courses[key].get("id")) != cid:
+                key += "_" + cid
 
             if key not in new_courses:
                 folder_name = cs.render_folder_name(c, tpl)
@@ -408,7 +457,8 @@ class SemesterCoursesWindow(tk.Toplevel):
                     "shortname": c.get("shortname", ""),
                     "code": c.get("code", ""),
                     "path": course_dir,
-                    "mute": False
+                    "mute": False,
+                    "baseline_pending": not cs.state_path(c["id"]).exists(),
                 }
                 new_courses[key] = entry
                 added_names.append(c["name"])
@@ -429,6 +479,178 @@ class SemesterCoursesWindow(tk.Toplevel):
         self.destroy()
 
 
+class LoginWindow(tk.Toplevel):
+    def __init__(self, app):
+        super().__init__(app.root)
+        self.app = app
+        self.title("登录 Moodle")
+        self.transient(app.root)
+        self.resizable(False, False)
+        self.grab_set()
+        cfg = cs.load_config()
+        using_vault = cs.get_path(cfg, "moodle.auth") == "bitwarden"
+        self.mode = tk.StringVar(self, "vault" if using_vault else "password")
+        self.url = tk.StringVar(self, cs.get_path(cfg, "moodle.url") or "")
+        self.user = tk.StringVar(self, cs.get_path(cfg, "moodle.user") or "")
+        self.password = tk.StringVar(self)
+        self.item = tk.StringVar(self, cs.get_path(cfg, "moodle.bitwarden_item") or "")
+        self.feedback = tk.StringVar(self)
+
+        form = ttk.Frame(self, padding=18)
+        form.pack(fill="both", expand=True)
+        form.columnconfigure(1, weight=1)
+        ttk.Label(form, text="学校 Moodle 网址").grid(row=0, column=0, sticky="w", padx=(0, 12))
+        ttk.Entry(form, textvariable=self.url, width=36).grid(row=0, column=1, sticky="ew")
+        ttk.Radiobutton(form, text="账号密码", value="password", variable=self.mode,
+                        command=self._show_method).grid(row=1, column=0, sticky="w", pady=10)
+        ttk.Radiobutton(form, text="Bitwarden", value="vault", variable=self.mode,
+                        command=self._show_method).grid(row=1, column=1, sticky="w")
+        self.password_fields = ttk.Frame(form)
+        self.password_fields.columnconfigure(1, weight=1)
+        ttk.Label(self.password_fields, text="学号 / 用户名").grid(row=0, column=0, sticky="w", padx=(0, 12))
+        self.user_entry = ttk.Entry(self.password_fields, textvariable=self.user)
+        self.user_entry.grid(row=0, column=1, sticky="ew")
+        ttk.Label(self.password_fields, text="密码").grid(row=1, column=0, sticky="w", pady=6)
+        ttk.Entry(self.password_fields, textvariable=self.password, show="*").grid(row=1, column=1, sticky="ew")
+        self.vault_fields = ttk.Frame(form)
+        self.vault_fields.columnconfigure(1, weight=1)
+        ttk.Label(self.vault_fields, text="条目 ID").grid(row=0, column=0, sticky="w", padx=(0, 12))
+        self.item_entry = ttk.Entry(self.vault_fields, textvariable=self.item)
+        self.item_entry.grid(row=0, column=1, sticky="ew")
+        ttk.Label(self.vault_fields, text="在已解锁 Bitwarden 的本机环境中打开 MKGUI。",
+                  wraplength=320).grid(row=1, columnspan=2, sticky="w", pady=(6, 0))
+        ttk.Label(form, textvariable=self.feedback, wraplength=360).grid(
+            row=3, columnspan=2, sticky="w", pady=(10, 4))
+        self.submit = ttk.Button(form, text="登录并查找课程", command=self._submit)
+        self.submit.grid(row=4, column=1, sticky="e")
+        self.protocol("WM_DELETE_WINDOW", self._close)
+        self.bind("<Return>", lambda _event: self._submit())
+        self._show_method()
+
+    def _show_method(self):
+        vault = self.mode.get() == "vault"
+        self.password_fields.grid_remove()
+        self.vault_fields.grid_remove()
+        fields = self.vault_fields if vault else self.password_fields
+        fields.grid(row=2, columnspan=2, sticky="ew")
+        (self.item_entry if vault else self.user_entry).focus_set()
+
+    def _submit(self):
+        if self.submit.instate(["disabled"]):
+            return
+        url = self.url.get().strip()
+        if not url:
+            self.feedback.set("请填写学校 Moodle 网址。")
+            return
+        args = ["login", "--json", "--url", url]
+        input_text = None
+        if self.mode.get() == "vault":
+            item = self.item.get().strip()
+            if not item:
+                self.feedback.set("请填写 Bitwarden 的 Moodle 条目 ID。")
+                return
+            args += ["--bitwarden", item]
+        else:
+            user, password = self.user.get().strip(), self.password.get()
+            if not user or not password:
+                self.feedback.set("请填写学号或用户名，以及 Moodle 密码。")
+                return
+            args += ["--password-stdin", "--user=" + user]
+            input_text = password + "\n"
+            self.password.set("")
+        self.submit.state(["disabled"])
+        self.feedback.set("正在登录并查找课程…")
+        _run_in_background(self, lambda: _run_command(args, input_text=input_text, timeout=120), self._done)
+
+    def _close(self):
+        if not self.submit.instate(["disabled"]):
+            self.destroy()
+
+    def _done(self, success, result):
+        self.submit.state(["!disabled"])
+        if not success or not result.get("ok"):
+            self.feedback.set(result.get("error") or "登录未完成。")
+            return
+        self.destroy()
+        self.app._refresh_status()
+        if self.app.courses:
+            self.app.footer_msg.configure(text="Moodle 登录成功，可以试跑预览。")
+        else:
+            self.app.open_semester_switch(refresh=True)
+
+
+class ReminderWindow(tk.Toplevel):
+    def __init__(self, app):
+        super().__init__(app.root)
+        self.app = app
+        self.title("本机提醒")
+        self.transient(app.root)
+        self.resizable(False, False)
+        self.grab_set()
+        cfg = cs.load_config()
+        self.times = tk.StringVar(self, ", ".join(cs.get_path(cfg, "delivery.schedule") or []))
+        self.feedback = tk.StringVar(self, "开始前请确认只有一处定时。")
+        form = ttk.Frame(self, padding=18)
+        form.pack(fill="both", expand=True)
+        ttk.Label(form, text="每天提醒时间").grid(row=0, column=0, sticky="w", padx=(0, 12))
+        ttk.Entry(form, textvariable=self.times, width=22).grid(row=0, column=1, sticky="ew")
+        ttk.Label(form, text="多个时间用逗号分隔，例如 08:30,19:30。").grid(
+            row=1, columnspan=3, sticky="w", pady=(5, 10))
+        self.test = ttk.Button(form, text="发送测试通知", command=self._test)
+        self.test.grid(row=2, column=0, sticky="w")
+        self.start = ttk.Button(form, text="启用本机定时", command=self._start)
+        self.start.grid(row=2, column=1)
+        self.stop = ttk.Button(form, text="关闭本机定时", command=self._stop)
+        self.stop.grid(row=2, column=2, sticky="e")
+        ttk.Label(form, textvariable=self.feedback, wraplength=380).grid(
+            row=3, columnspan=3, sticky="w", pady=(10, 0))
+
+    def _run(self, work):
+        for button in (self.test, self.start, self.stop):
+            button.state(["disabled"])
+        self.feedback.set("正在处理…")
+        _run_in_background(self, work, self._done)
+
+    def _done(self, success, result):
+        for button in (self.test, self.start, self.stop):
+            button.state(["!disabled"])
+        self.app._refresh_status()
+        self.feedback.set(result.get("message") or result.get("error") or ("已完成。" if success else "操作失败。"))
+
+    def _test(self):
+        def work():
+            import sender
+            ok, message = sender.send_text("这是一条 Moodle-killer 测试通知。", channel="local")
+            return ok, {"message": message}
+        self._run(work)
+
+    def _start(self):
+        cfg = cs.load_config()
+        if not self.app.courses and not self.app.has_teams_sources():
+            self.feedback.set("请先登录并选择课程，或设置 Teams 文件来源。")
+            return
+        try:
+            times = cs.coerce("delivery.schedule", self.times.get())
+        except ValueError as exc:
+            self.feedback.set(str(exc))
+            return
+        cs.set_path(cfg, "delivery.schedule", times)
+        cs.set_path(cfg, "delivery.channel", "local")
+
+        def work():
+            ok, message = onboarding.install_schedule(python=_console_python(), cfg=cfg)
+            if ok:
+                latest = cs.load_config()
+                cs.set_path(latest, "delivery.schedule", times)
+                cs.set_path(latest, "delivery.channel", "local")
+                cs.save_config(latest)
+            return ok, {"message": message}
+        self._run(work)
+
+    def _stop(self):
+        self._run(lambda: _run_command(["schedule", "off"], expect_json=False))
+
+
 class MoodleToolbarApp:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -447,6 +669,7 @@ class MoodleToolbarApp:
         # 构建主界面
         self._build_ui()
         self._refresh_status()
+        self.scan_running = False
 
     def _build_ui(self):
         # 整体主容器
@@ -477,6 +700,11 @@ class MoodleToolbarApp:
                                    padx=8, pady=3, font=(FONT_FAMILY, 10), cursor="hand2")
         self.path_badge.pack(side="right")
         self.path_badge.bind("<Button-1>", lambda e: self.open_moodle_folder())
+
+        self.btn_login = self._create_pill_button(top_bar, "登录 Moodle", self.open_login_window)
+        self.btn_login.pack(side="right", padx=6)
+        self.btn_reminder = self._create_pill_button(top_bar, "本机提醒", self.open_reminder_window)
+        self.btn_reminder.pack(side="right")
 
         # ── 2. 核心操作药丸工具栏 ──────────────────────────────────────────
         tools_row = tk.Frame(self.main_frame, bg=COLOR_BG)
@@ -595,8 +823,11 @@ class MoodleToolbarApp:
         self.cfg = cs.load_config()
         self.courses = cs.load_courses()
 
-        user = cs.get_path(self.cfg, "moodle.user") or "未登录"
-        sched = ", ".join(cs.get_path(self.cfg, "delivery.schedule") or ["08:30"])
+        account_ready = cs.credentials_ok(self.cfg)
+        using_vault = cs.get_path(self.cfg, "moodle.auth") == "bitwarden"
+        self.btn_login.configure(text="登录设置" if account_ready else "登录 Moodle")
+        self.status_title.configure(text="Moodle-killer")
+        self.dot_label.configure(fg=COLOR_SUCCESS if account_ready else COLOR_WARNING)
 
         # 精准获取课程子文件夹的上一级父目录
         parent_dir = get_courses_parent_dir(self.cfg, self.courses)
@@ -605,9 +836,10 @@ class MoodleToolbarApp:
         if parent_dir.startswith(home):
             short_dir = "~" + parent_dir[len(home):]
 
-        self.status_sub.configure(text=f"学号 {user} · 每日 {sched}")
+        self.status_sub.configure(text="Bitwarden" if using_vault else ("已配置账号" if account_ready else "未登录"))
         self.path_badge.configure(text=f"📁 {short_dir}")
-        self.footer_msg.configure(text=f"共接管 {len(self.courses)} 门课程 · 课件随时自动同步")
+        self.footer_msg.configure(text=f"已选择 {len(self.courses)} 门课程")
+        self._render_courses_list()
 
     def toggle_expand(self):
         if self.is_expanded:
@@ -620,9 +852,25 @@ class MoodleToolbarApp:
             self.btn_toggle.configure(text="收起 ▴")
             self.is_expanded = True
 
-    def open_semester_switch(self):
+    def open_login_window(self):
+        LoginWindow(self)
+
+    def open_reminder_window(self):
+        ReminderWindow(self)
+
+    def has_teams_sources(self):
+        from teams_sync import load_sources
+        try:
+            return any(isinstance(source, dict) and not source.get("mute")
+                       for source in load_sources().values())
+        except (OSError, ValueError):
+            return False
+
+    def open_semester_switch(self, refresh=False):
         """打开新学期选课与勾选管理窗口。"""
-        SemesterCoursesWindow(self)
+        window = SemesterCoursesWindow(self)
+        if refresh:
+            window.fetch_from_moodle()
 
     def open_moodle_folder(self):
         """精准打开所有课程子文件夹的上一级总目录。"""
@@ -654,53 +902,41 @@ class MoodleToolbarApp:
             messagebox.showerror("失败", "重新绑定目录失败，请检查路径权限。")
 
     def trigger_fresh(self):
-        def worker():
-            self.btn_fresh.configure(text="同步中...", bg=COLOR_PRIMARY_HOVER)
-            self.footer_msg.configure(text="正在全量重扫 Moodle 课件与作业...")
-            try:
-                script = os.path.join(HERE, "moodle_prep.py")
-                cmd = [sys.executable or "python3", script]
-                env = dict(os.environ)
-                env["MOODLE_KILLER_SOURCE"] = "fresh_gui"
-                p = subprocess.run(cmd, env=env, capture_output=True, text=True)
-                if p.returncode == 0:
-                    self.root.after(0, lambda: self._on_fresh_done(True, "同步完成！所有最新课件已更新。"))
-                else:
-                    self.root.after(0, lambda: self._on_fresh_done(False, "同步异常，请检查网络或账号。"))
-            except Exception as e:
-                self.root.after(0, lambda: self._on_fresh_done(False, f"执行出错: {e}"))
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _on_fresh_done(self, success, msg):
-        self.btn_fresh.configure(text="🔄 立即同步", bg=COLOR_PRIMARY)
-        self._refresh_status()
-        if success:
-            messagebox.showinfo("同步完成", msg)
-        else:
-            messagebox.showwarning("提示", msg)
+        self._scan(preview=False)
 
     def trigger_test(self):
-        def worker():
-            self.btn_test.configure(text="检测中...")
-            self.footer_msg.configure(text="正在安全试跑检测（不写状态、不改文件）...")
-            try:
-                script = os.path.join(HERE, "moodle_prep.py")
-                cmd = [sys.executable or "python3", script, "--dry-run"]
-                env = dict(os.environ)
-                env["MOODLE_KILLER_TEST"] = "1"
-                p = subprocess.run(cmd, env=env, capture_output=True, text=True)
-                out = p.stdout.strip()
-                self.root.after(0, lambda: self._on_test_done(out or "扫描完成，当前没有待处理的新内容。"))
-            except Exception as e:
-                self.root.after(0, lambda: self._on_test_done(f"试跑出错: {e}"))
+        self._scan(preview=True)
 
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _on_test_done(self, msg):
-        self.btn_test.configure(text="🧪 试跑预览")
+    def _scan(self, preview):
+        if self.scan_running:
+            return
         self._refresh_status()
-        messagebox.showinfo("试跑预览结果", msg)
+        if not self.courses and not self.has_teams_sources():
+            if cs.credentials_ok(self.cfg):
+                self.open_semester_switch(refresh=True)
+            else:
+                self.open_login_window()
+            return
+        self.scan_running = True
+        self.footer_msg.configure(text="正在试跑预览…" if preview else "正在同步课件…")
+        command = ["test" if preview else "fresh", "--json"]
+
+        def done(success, result):
+            self.scan_running = False
+            self._refresh_status()
+            title = "试跑预览" if preview else "立即同步"
+            if not success:
+                messagebox.showwarning(title, result.get("error") or "扫描未完成。", parent=self.root)
+                return
+            if result.get("status") == "skipped":
+                message = "另一轮扫描正在进行。"
+            elif preview:
+                message = result.get("notification") or "试跑通过，本轮没有新内容。"
+            else:
+                message = "\n".join([result.get("delivery") or "同步完成", *result.get("signals", [])])
+            messagebox.showinfo(title, message, parent=self.root)
+
+        _run_in_background(self.root, lambda: _run_command(command), done)
 
 
 def launch_gui():

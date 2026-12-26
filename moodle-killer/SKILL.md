@@ -60,9 +60,9 @@ Teams 团队文件可先由 OneDrive 客户端同步到本地，再由本技能�
 
 ## 二、安装、配置与发送
 
-通用流程见 [Agent 提示词](references/AGENT-PROMPTS.md)。先用 `mk status` 确定命令和数据目录是否可访问。用户在自己的可信终端完成 `mk login` 或 [Bitwarden 登录](references/BITWARDEN.md)。由用户直接操作凭据，Agent 只接收检查结果。
+按 [Agent 操作指南](references/AGENT-PROMPTS.md) 安装并打开 MKGUI。用户在「登录 Moodle」里选账号密码或 Bitwarden，也可主动交给 Agent 代为配置普通账号。
 
-登录后用 `mk test --json` 确认课程可读。课程为空时让用户用 `mk add` 选择。确认收到通道测试之后，再启用一种调度方式。系统定时用 `mk schedule auto`。外部 Agent 任务执行 `mk fresh --report-only` 并投递当前结果的 `notification`。
+登录后在 MKGUI 点「试跑预览」。课程为空时到「课程」里刷新并勾选。用户可在「本机提醒」中测试送达和设置时间。外部 Agent 任务执行 `mk fresh --report-only` 并投递当前结果的 `notification`。
 
 验收时分别汇报登录、课程、试跑、排期和实际测试消息的结果。
 

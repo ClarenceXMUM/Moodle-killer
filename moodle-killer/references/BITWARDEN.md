@@ -23,16 +23,13 @@ Moodle-killer reads one login item using the local Bitwarden Password Manager CL
    bw list items --search Moodle | ConvertFrom-Json | Select-Object name,id
    ```
 
-3. 将示例网址和 `ITEM_ID` 换成学校网址和对应条目 ID，然后在同一终端验证。 / Substitute the school URL and `ITEM_ID`, then verify in the same terminal.
-
-   ```sh
-   mk login --url https://moodle.example.edu --bitwarden ITEM_ID
-   mk test
-   ```
+3. 从同一个已解锁的终端打开 MKGUI。运行 `mkgui`，或使用安装时显示的完整启动路径。在窗口点击「登录 Moodle → Bitwarden」，填写学校网址和条目 ID。登录后点「试跑预览」。 / Open MKGUI from the same unlocked terminal using `mkgui` or the full launcher path from installation. In the login window, choose Bitwarden, enter the school URL and item ID, and run a preview after signing in.
 
    登入成功后，Moodle-killer 会清空配置里旧的 Moodle 密码。以后更新密码时直接编辑密码库条目。已有的备份或历史日志需要由持有人自行检查。 / After successful login, Moodle-killer clears the old Moodle password from the active config. Edit the vault item when the password changes. Check any preexisting backups or logs separately.
 
-4. 手动运行完毕后，用 `bw lock` 锁定密码库。 / When finished running manually, lock the vault with `bw lock`.
+4. 手动运行完毕后，用 `bw lock` 锁定密码库。 / When finished, lock the vault with `bw lock`.
+
+需要在可信本机任务里直接验收时，可用 `mk login --url https://moodle.example.edu --bitwarden ITEM_ID` 和 `mk test`。 / Trusted local runners can also verify with those commands.
 
 ## 定时任务 / Scheduled runs
 

@@ -461,7 +461,7 @@ def resolve(explicit=None, need_gui=True, dry_run=False):
                             % (_s(ver), "、".join(_s(v) for v in VERIFIED)))
     cur = env_python()
     if cur:
-        cok, cver, _ = probe(cur)
+        cok, cver, _ = probe(cur, need_gui=need_gui)
         if cok and cver[:2] == ver[:2]:
             out.update({"ok": True, "python": str(exe), "env": str(cur),
                         "steps": out["steps"] + ["已有专属环境就是同一个大版本，复用：%s" % cur]})
@@ -480,7 +480,7 @@ def resolve(explicit=None, need_gui=True, dry_run=False):
     return out
 
 
-def bootstrap(explicit=None, targets=None, skill_dir=None, dry_run=False, quiet=False):
+def bootstrap(explicit=None, targets=None, skill_dir=None, dry_run=False, quiet=False, need_gui=False):
     """完整一遍：回滚残留 → 找/装解释器 → 建环境 → 备份 → 意图 → 切换。
 
     返回 (成功?, 报告行 list)。
@@ -495,7 +495,7 @@ def bootstrap(explicit=None, targets=None, skill_dir=None, dry_run=False, quiet=
     if not ok:
         return False, lines + ["❌ 有未完成的上一次切换且没能自动回滚，已停止。"]
 
-    r = resolve(explicit=explicit, need_gui=False, dry_run=dry_run)
+    r = resolve(explicit=explicit, need_gui=need_gui, dry_run=dry_run)
     lines += r["steps"]
     for l in r["steps"]:
         say("  " + l)
@@ -551,7 +551,7 @@ def bootstrap(explicit=None, targets=None, skill_dir=None, dry_run=False, quiet=
             Path(d).resolve() in install_dirs[1:] for d in hi._target_dirs(names=[name]))]
         hi._write_install_json(install_dirs[1:], src_dir=str(source or src_dir),
                                extra={"app": str(app), "interpreter": r["env"],
-                                      "python": r["python"], "harnesses": harnesses})
+                                      "python": r["python"], "harnesses": harnesses, "gui": need_gui})
     except Exception as e:
         lines.append("❌ 切换中途失败：%s —— 正在回滚" % e)
         rok, more = rollback(root, items)

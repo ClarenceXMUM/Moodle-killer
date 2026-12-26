@@ -16,6 +16,7 @@
 param(
   [switch]$DryRun,
   [switch]$CliOnly,
+  [switch]$Gui,
   [string]$Python = ""
 )
 $ErrorActionPreference = "Stop"
@@ -102,12 +103,16 @@ Say ""
 Say "== 2/3 安装本地应用（含运行环境）=="
 $installArgs = @("install")
 if ($CliOnly) { $installArgs += "--cli-only" }
+if ($Gui) {
+  $installArgs += "--gui"
+  if ($Python) { $installArgs += @("--python", $py) }
+}
 & $py (Join-Path $Scripts "mk.py") @installArgs
 if ($LASTEXITCODE -ne 0) { Die "安装失败。上面的输出写了卡在哪一步；修好后重跑 install.ps1" }
 
 Say ""
 Say "== 3/3 下一步 =="
-Say "  mkgui           打开桌面工具栏（点按钮就能用；桌面上的图标也能双击）"
+Say "  mkgui           打开桌面工具栏，选择「登录 Moodle」"
 Say "  mk              看现在什么情况"
 Say "  mk login        在你自己的终端登录 Moodle"
 Say "  mk test         试跑一次（不推送）"

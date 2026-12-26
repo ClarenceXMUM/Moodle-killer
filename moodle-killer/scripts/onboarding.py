@@ -570,13 +570,13 @@ def _runner_command(python=None):
                             script])
 
 
-def install_schedule(kind="auto", python=None):
+def install_schedule(kind="auto", python=None, cfg=None):
     """把每日任务挂到系统上。怎么挂（launchd / cron / 任务计划程序）由 platform_support 决定，
     这里只负责把「跑什么、几点跑、日志写哪」告诉它。返回 (ok, message)。
 
     `python`：用哪个解释器跑（安装时传专属环境里的那个，免得又退回系统自带那份）。
     """
-    cfg = cs.load_config()
+    cfg = cs.load_config() if cfg is None else cfg
     if kind not in ("manual", "off") and cs.get_path(cfg, "moodle.auth") == "bitwarden":
         return False, ("Bitwarden 需要执行环境提供已解锁会话。请使用已配置凭据的可信外部任务，"
                        "并在那个环境中先运行 mk test。")
@@ -667,7 +667,8 @@ def list_questions(advanced=False):
     return out
 
 
-def quick_setup(username=None, password=None, url=None, root=None, as_json=False, bitwarden_item=None):
+def quick_setup(username=None, password=None, url=None, root=None, as_json=False,
+                bitwarden_item=None, use_local_password=False):
     """验证登录并初始化课程，调度由用户在试跑通过后启用。"""
     cs.init_home()
 
@@ -679,7 +680,7 @@ def quick_setup(username=None, password=None, url=None, root=None, as_json=False
         return 2
 
     cfg = cs.load_config()
-    if cs.get_path(cfg, "moodle.auth") == "bitwarden" and not bitwarden_item:
+    if cs.get_path(cfg, "moodle.auth") == "bitwarden" and not (bitwarden_item or use_local_password):
         return fail("当前登录由 Bitwarden 提供。请在本机终端运行 mk login。")
 
     if not username:
@@ -764,6 +765,9 @@ def quick_setup(username=None, password=None, url=None, root=None, as_json=False
     if bitwarden_item:
         cfg["moodle"].update(auth="bitwarden", bitwarden_item=bitwarden_item, user="", password="")
     else:
+        if use_local_password:
+            cfg["moodle"].pop("auth", None)
+            cfg["moodle"].pop("bitwarden_item", None)
         cfg["moodle"].update(user=str(username).strip(), password=str(password))
 
     if not as_json:

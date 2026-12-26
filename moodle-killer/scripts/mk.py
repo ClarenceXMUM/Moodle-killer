@@ -1803,8 +1803,9 @@ def cmd_install(args):
     names = list(getattr(args, "only", None) or []) or (
         [getattr(args, "harness", None)] if getattr(args, "harness", None) else None)
     cli_only = getattr(args, "cli_only", False)
+    need_gui = getattr(args, "gui", False)
     if cli_only and (names or args.all or args.no_env):
-        bad("--cli-only 只能与 --python 一起使用。")
+        bad("--cli-only 与 --only、--all、--no-env 不能同时使用。")
         return 2
     if args.all and not names:
         names = harness_install.ALL_AGENTS
@@ -1815,7 +1816,7 @@ def cmd_install(args):
     if getattr(args, "no_env", False):
         # 不建专属环境：就用现在这个解释器（但版本也得过关）
         import platform_support as _ps
-        ok, ver, why = bootstrap.probe(_ps.python_exe())
+        ok, ver, why = bootstrap.probe(_ps.python_exe(), need_gui=need_gui)
         if not ok:
             print("  ❌ 当前解释器不合格：%s" % why)
             return 1
@@ -1830,10 +1831,10 @@ def cmd_install(args):
     if src == cs.app_dir().resolve():
         src = harness_install.get_source_dir()
     interpreter = getattr(args, "python", "")
-    if not interpreter and sys.prefix == sys.base_prefix:
+    if not interpreter and sys.prefix == sys.base_prefix and not need_gui:
         interpreter = sys.executable
     ok, lines = bootstrap.bootstrap(explicit=interpreter or None,
-                                    targets=targets, skill_dir=src)
+                                    targets=targets, skill_dir=src, need_gui=need_gui)
     for line in lines:
         print("  " + line)
     print()
@@ -1877,6 +1878,8 @@ def cmd_update(args):
         command.append("--cli-only")
     elif info.get("harnesses"):
         command.extend(["--only", *info["harnesses"]])
+    if info.get("gui"):
+        command.append("--gui")
     return subprocess.run(command).returncode
 
 
@@ -1970,16 +1973,33 @@ def cmd_login(args):
     这是给普通用户的默认入口：密码既不进聊天记录，也不进 shell 历史 / 进程列表。
     """
     import getpass
+    import onboarding
+
+    def fail(message):
+        if args.json:
+            print(json.dumps({"ok": False, "error": message}, ensure_ascii=False))
+        else:
+            bad(message)
+        return 2
+
     cfg = cs.load_config()
     cur_user = cs.get_path(cfg, "moodle.user") or ""
     cur_url = cs.get_path(cfg, "moodle.url") or ""
+    if args.password_stdin:
+        if not args.user or not (args.url or cur_url):
+            return fail("请填写 Moodle 网址与账号。")
+        password = sys.stdin.readline().rstrip("\r\n")
+        if not password:
+            return fail("密码不能为空。")
+        return onboarding.quick_setup(username=args.user, password=password, url=args.url or cur_url,
+                                      as_json=args.json, use_local_password=True)
+
     use_keychain = cs.get_path(cfg, "moodle.auth") == "macos-keychain"
     vault_item = args.bitwarden
     if not vault_item and cs.get_path(cfg, "moodle.auth") == "bitwarden":
         vault_item = cs.get_path(cfg, "moodle.bitwarden_item")
         if not vault_item:
-            bad("缺少 Bitwarden 条目 ID。请在本机终端运行 mk login --bitwarden ITEM_ID。")
-            return 2
+            return fail("缺少 Bitwarden 条目 ID。")
     if vault_item:
         from moodle_bitwarden import BitwardenError, login_fields
 
@@ -1987,9 +2007,7 @@ def cmd_login(args):
         try:
             user, password = login_fields(vault_item, url)
         except BitwardenError as exc:
-            bad(str(exc))
-            return 2
-        import onboarding
+            return fail(str(exc))
         result = onboarding.quick_setup(username=user, password=password, url=url,
                                         as_json=args.json, bitwarden_item=vault_item)
         if result == 0 and ps.scheduler_status()[0] == "ok":
@@ -2036,7 +2054,6 @@ def cmd_login(args):
             return 2
         ok("Moodle 钥匙串已更新，Playwright 登录已验证。")
         return 0
-    import onboarding
     return onboarding.quick_setup(username=user, password=password, url=url,
                                   root=None, as_json=bool(getattr(args, "json", False)))
 
@@ -2153,8 +2170,18 @@ def cmd_rebind(args):
 
 
 def cmd_gui(args):
-    import gui
-    gui.launch_gui()
+    try:
+        import gui
+    except ImportError as exc:
+        if exc.name not in ("tkinter", "_tkinter"):
+            raise
+        bad("当前 Python 缺少 Tkinter。请使用安装脚本的桌面模式重新安装。")
+        return 2
+    try:
+        gui.launch_gui()
+    except gui.tk.TclError:
+        bad("无法打开桌面窗口。请在有图形界面的本机用户会话里启动 MKGUI。")
+        return 2
     return 0
 
 
@@ -2189,7 +2216,9 @@ def build_parser():
     sp = add("login", cmd_login, "登录（密码在终端里自己输入，不进聊天 / 命令行）")
     sp.add_argument("--user", "-u", help="学号 / 用户名")
     sp.add_argument("--url", help="Moodle 网站")
-    sp.add_argument("--bitwarden", metavar="ITEM_ID", help="从本机已解锁的 Bitwarden CLI 读取登录条目")
+    login_method = sp.add_mutually_exclusive_group()
+    login_method.add_argument("--bitwarden", metavar="ITEM_ID", help="从本机已解锁的 Bitwarden CLI 读取登录条目")
+    login_method.add_argument("--password-stdin", action="store_true", help="从标准输入读密码（供桌面窗口使用）")
 
     add("review", cmd_review, "看「关键词没命中、待判断」的条目")
     sp = add("completion", cmd_completion, "看完成度快照 / 撤销上一轮勾的 Done")
@@ -2282,6 +2311,7 @@ def build_parser():
     sp.add_argument("--python", default="", help="用你指定的解释器（3.11+）")
     sp.add_argument("--no-env", action="store_true", help="不建专属环境，就用当前这个解释器")
     sp.add_argument("--cli-only", action="store_true", help="只安装应用与命令，不复制助手技能")
+    sp.add_argument("--gui", action="store_true", help="为桌面窗口选择支持 Tkinter 的运行环境")
 
     add("update", cmd_update, "从远端拉取最新代码并同步")
 

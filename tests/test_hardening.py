@@ -23,6 +23,7 @@ import config_store as cs
 import moodle_prep as mp
 import moodle_bitwarden as bw
 import moodle_client as mc
+import mk
 import onboarding
 import run_lock
 import sender
@@ -182,6 +183,28 @@ class BitwardenTests(Base):
         self.assertIn("Bitwarden", output["error"])
         self.assertIsNone(output["notification"])
         send.assert_not_called()
+
+
+class DesktopLoginTests(Base):
+    def test_password_from_stdin_can_explicitly_replace_vault_login(self):
+        self.cfg["moodle"].update(auth="bitwarden", bitwarden_item=BitwardenTests.ITEM_ID)
+        cs.save_config(self.cfg)
+        password = "example password "
+        stdout = io.StringIO()
+        client = Mock()
+        client.login.return_value = True
+        client.discover_courses.return_value = []
+        with patch("sys.stdin", io.StringIO(password + "\n")), \
+                patch.object(mc, "MoodleClient", return_value=client) as connect, \
+                contextlib.redirect_stdout(stdout):
+            code = mk.main(["login", "--password-stdin", "--user", "student", "--json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(connect.call_args.kwargs["password"], password)
+        saved = cs.load_config()["moodle"]
+        self.assertEqual(saved["password"], password)
+        self.assertNotIn("bitwarden_item", saved)
+        self.assertTrue(json.loads(stdout.getvalue())["ok"])
+        self.assertNotIn(password, stdout.getvalue())
 
 
 class BaselineTests(Base):
