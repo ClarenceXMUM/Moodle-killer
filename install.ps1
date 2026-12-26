@@ -15,6 +15,7 @@
 #   3) 复制到各助手的技能目录 + 生成 mk / mkgui 快捷命令 + 桌面图标
 param(
   [switch]$DryRun,
+  [switch]$CliOnly,
   [string]$Python = ""
 )
 $ErrorActionPreference = "Stop"
@@ -75,10 +76,13 @@ if (-not $py) {
     }
   }
   if ($uv -and -not $DryRun) {
+    # Get-Command 给的是 ApplicationInfo（有 .Source）；刚装完 uv 时只能靠
+    # Test-Path 拿到 FileInfo（只有 .FullName）—— 少一条兜底就会 `& $null` 直接崩。
+    $uvExe = if ($uv.PSObject.Properties["Source"]) { $uv.Source } else { $uv.FullName }
     Say "  用 uv 装一个 Python 3.12…"
-    & $uv.Source python install 3.12
+    & $uvExe python install 3.12
     if ($LASTEXITCODE -ne 0) { Die "uv 装 Python 失败" }
-    $found = (& $uv.Source python find 3.12 2>$null | Select-Object -Last 1)
+    $found = (& $uvExe python find 3.12 2>$null | Select-Object -Last 1)
     if (-not (TestPy $found)) { Die "uv 装完了但没找到可用的解释器。手动指定： install.ps1 -Python `"<路径>`"" }
     $py = $found
   }
@@ -89,22 +93,23 @@ if ($py -and -not $DryRun) {
 }
 
 if ($DryRun) {
-  Say "  （dry-run）会：① 建一个专属环境并装依赖 ② 复制到各助手的技能目录 ③ 生成 mk / mkgui 快捷命令 + 桌面图标"
+  Say "  （dry-run）会安装本地应用、专属环境和 mk 命令。"
+  if (-not $CliOnly) { Say "  同时复制助手技能。" }
   exit 0
 }
 
 Say ""
-Say "== 2/3 装到你的助手（含运行环境）=="
-# 剩下的活交给 mk install：建专属环境、铺技能副本、生成快捷命令、桌面图标、更新定时任务，
-# 而且是「先建后切、失败可逆」—— 中途出问题会回到切换前的状态。
-& $py (Join-Path $Scripts "mk.py") install
+Say "== 2/3 安装本地应用（含运行环境）=="
+$installArgs = @("install")
+if ($CliOnly) { $installArgs += "--cli-only" }
+& $py (Join-Path $Scripts "mk.py") @installArgs
 if ($LASTEXITCODE -ne 0) { Die "安装失败。上面的输出写了卡在哪一步；修好后重跑 install.ps1" }
 
 Say ""
 Say "== 3/3 下一步 =="
 Say "  mkgui           打开桌面工具栏（点按钮就能用；桌面上的图标也能双击）"
 Say "  mk              看现在什么情况"
-Say "  mk quick-setup  极速配置（只给学号密码）"
+Say "  mk login        在你自己的终端登录 Moodle"
 Say "  mk test         试跑一次（不推送）"
 Say ""
 Say "  新开一个终端窗口，让 mk / mkgui 生效。"

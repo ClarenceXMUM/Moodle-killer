@@ -15,7 +15,7 @@ mk doctor --json   # 结构化结果（给 Agent 解析）
 
 ```
 mk doctor
-├─ ❌ 账号信息 / 登录测试失败 → 核对学号密码：mk set 密码 xxx；或先手动登录一次学校网站
+├─ ❌ 账号信息 / 登录测试失败 → 用户在本机运行 mk login，或检查 Bitwarden 会话与条目
 ├─ ❌ 推送通道缺凭据      → 按 doctor 的 → 提示补（如 mk set delivery.ntfy.topic xxx）
 ├─ ⚠️ 没找到定时任务      → 见下面「定时器」
 ├─ ⚠️ 已选课程 0 门       → mk add 课程名
@@ -24,7 +24,7 @@ mk doctor
 
 ### ② 定时器
 
-`mk doctor` 的「定时任务」只认 **launchd / crontab**。如果定时是靠别的调度器（比如 Hermes 的 cron、系统任务计划），doctor 会显示「没找到定时任务」——**这不一定是坏事**。
+`mk doctor` 可检查 macOS 的 launchd、Windows 计划任务、cron 和部分 Hermes 配置。其他执行器请核对它自己的任务记录。
 
 先确认「到底谁在负责触发」：
 
@@ -100,7 +100,7 @@ mk test        # 试跑：脚本本轮认到的东西全在这儿（不下载不
 
 ### ②-4 课程文件夹的名字和配置对不上（课件可能被劈成两半）
 
-**症状**：`mk doctor` 报「下载目录对不上磁盘」，或你手动改过 Knowledge 里的课程文件夹名。
+**症状**：`mk doctor` 报「下载目录对不上磁盘」，或你手动改过课程文件夹名。
 
 **为什么会出事**：配置里写的是「这门课的课件放哪」。文件夹被改名/搬走后，扫描会**按配置新建一个空目录**，于是同一门课的课件从此分两处。**这个命令不只比配置字符串，会同时看磁盘**：
 
@@ -224,7 +224,7 @@ echo $PATH | tr ':' '\n' | grep .local/bin
 source ~/.zshrc                    # 新终端生效
 ```
 
-没有 shim 就重跑 `./install.sh`。临时用完整路径也行：`python3 ~/Projects/Moodle-killer/moodle-killer/scripts/mk.py status`。
+快捷命令缺失时重跑当前仓库的安装脚本。命令已生成时可用安装输出中的完整路径，即使 Agent 的 PATH 还没刷新。
 
 ### ⑦ 装到助手后助手看不到这个技能
 
@@ -308,7 +308,7 @@ mk doctor --json
 mk test
 ```
 
-把这三条的输出贴出来（密码已自动打码），问题基本就定位了。
+分享失败项和脱敏后的错误。课程名、账号、个人路径和通知正文可能出现在输出中。
 
 ---
 
@@ -317,8 +317,9 @@ mk test
 - **`MOODLE_KILLER_HOME` 会粘住**：为测试导出过它（比如 `export MOODLE_KILLER_HOME=/tmp/mk-test`），之后所有命令都会指向那个目录，忘了 `unset` 就会看到「文件不存在」这类假故障。测试完先 `unset MOODLE_KILLER_HOME` 再跑 `verify --run`。
 - **要测新改动，先 `mk test`（试跑，产出落 `out/.dryrun/`，正式状态一个字不动）；要跑真的用 `mk fresh`**。动代码前先把 `~/.moodle-killer/`（config + courses + state）复制到 `backups/<日期>/`，跑完 `diff` 一比就知道有没有误伤——比再造一台「假电脑」便宜，也不用维护第二套环境。
 - **改了脚本要同步安装副本**：`bash install.sh`（或 `mk install <助手>`），否则助手读到的还是旧代码；用 `diff -rq <安装位置>/moodle-killer <仓库>/moodle-killer` 自查，应 0 差异。
-- **`install.json` 的 `skill_dir` 必须是仓库路径**，它决定「谁是源头」。若它指向某个安装副本（`~/.agents/skills/...`），
-  之后 `mk install` 就是**副本 → 副本**互相同步，仓库里改的 `references/`、`SKILL.md` 永远传不出去（`scripts/` 看不出问题，容易误判成已同步）。
-  自查：`python3 -c "import json;print(json.load(open('$HOME/.moodle-killer/install.json'))['skill_dir'])"`。
-  改了 references 却看不到生效，先查这里。
+- **`install.json` 的 `app` 记录运行目录，`skill_dir` 记录安装源。** 克隆目录移动后，重新运行新位置的安装脚本可更新安装源。
 - **`mk doctor` 报「没找到定时任务」**：如果你用的是 Hermes cron 而不是 launchd/crontab，新版会去 `~/.hermes/cron/jobs.json` 找；找不到才提示 `mk schedule auto`——**装之前先关掉 Hermes 里那条，否则会推两次**。
+
+## Bitwarden 与外部 Agent
+
+用 [Bitwarden 指引](BITWARDEN.md) 在实际执行环境验证解锁状态，然后运行 `mk test --json`。在聊天里只分享脱敏的报错。跨平台配置与定时排查可复制 [通用提示词](AGENT-PROMPTS.md)。

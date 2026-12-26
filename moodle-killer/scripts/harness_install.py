@@ -207,7 +207,7 @@ def _copy_bundle(dest, src_dir=None):
         else:
             shutil.copy2(src, dst)
     # 清掉旧版本遗留的多余文件（比如已废弃的 agents/ 目录），保证副本与源一致
-    keep = set(BUNDLE_ITEMS) | {"config.yaml", "courses.json", "out", "install.json"}
+    keep = set(BUNDLE_ITEMS) | {"config.yaml", "courses.json", "out", "install.json", "requirements.txt"}
     for name in os.listdir(dest):
         if name in keep:
             continue

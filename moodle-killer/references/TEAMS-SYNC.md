@@ -1,6 +1,6 @@
 # 从 Teams 的 OneDrive 同步文件夹抓课件
 
-Teams 文件在 OneDrive 客户端完成本地同步后，Moodle-killer 可读取该本地目录，把课程文件增量复制到 Knowledge，并沿用现有的 `[新文件]`、校验和推送流程。无需 Teams 自动化账号。
+Teams 文件在 OneDrive 客户端完成本地同步后，Moodle-killer 可读取该本地目录，把课程文件增量复制到你的课程目录，并沿用现有的 `[新文件]`、校验和推送流程。无需 Teams 自动化账号。
 
 ## 给用户的首次设置指引
 
@@ -12,7 +12,7 @@ Agent 在首次配置 Teams 文件来源时，先把下面的步骤告诉用户�
 4. 在弹出的窗口里选择 **我的文件**，确认添加。
 5. 等 OneDrive 在电脑上显示这个文件夹，打开其中一个文件，确认内容能读取；然后告诉 Agent「已同步」，有本地路径的话一并提供。
 
-**Agent 的停点**：用户没完成以上操作时，不创建 `teams_sources.json`，也不启动正式扫描。用户回复完成后，先在本机找到 OneDrive 下的对应文件夹，确认目录存在且至少一个目标文件可读取，再与用户确认要放入的 Knowledge 课程目录、筛选要复制的子文件夹，接着配置来源并做 `--dry-run`。如果用户已明确完成这些步骤且本机可验证，就直接继续，不重复要求操作。界面名称随 Teams/OneDrive 版本可能略有不同，可按“更多 → 添加 OneDrive 快捷方式 → 我的文件”寻找。
+**Agent 的停点**：用户没完成以上操作时，不创建 `teams_sources.json`，也不启动正式扫描。用户回复完成后，先在本机找到 OneDrive 下的对应文件夹，确认目录存在且至少一个目标文件可读取，再与用户确认要放入的课程目录、筛选要复制的子文件夹，接着配置来源并做 `--dry-run`。如果用户已明确完成这些步骤且本机可验证，就直接继续，不重复要求操作。界面名称随 Teams/OneDrive 版本可能略有不同，可按“更多 → 添加 OneDrive 快捷方式 → 我的文件”寻找。
 
 ## Agent 配置本地来源
 
@@ -23,7 +23,7 @@ Agent 在首次配置 Teams 文件来源时，先把下面的步骤告诉用户�
   "mat201_202609": {
     "name": "MAT201 Mathematical Analysis I",
     "source": "/Users/you/Library/CloudStorage/OneDrive-school/MAT201 Mathematical Analysis I 202609 - General",
-    "path": "/Users/you/Documents/Knowledge/MAT201 Mathematical Analysis 1",
+    "path": "/Users/you/Moodle/MAT201 Mathematical Analysis I",
     "folders": {
       "01 Class Materials": "Class Materials",
       "02 General": "Course Information",
@@ -37,7 +37,7 @@ Agent 在首次配置 Teams 文件来源时，先把下面的步骤告诉用户�
 }
 ```
 
-`folders` 只列要抓的顶层目录；未列入的 `Student Folders` 等目录不会复制。省略 `folders` 时使用上面这套默认映射。已有的 `Textbook` 目录会复用。空目录不会创建；Teams/OneDrive 删除源文件时，不删除 Knowledge 中的副本。
+`folders` 只列要抓的顶层目录；未列入的 `Student Folders` 等目录不会复制。省略 `folders` 时使用上面这套默认映射。已有的 `Textbook` 目录会复用。空目录不会创建；Teams/OneDrive 删除源文件时，不删除你本地已有的副本。
 
 检查与首次落地：
 

@@ -84,6 +84,82 @@ ACTIVITY_TYPE_CN = {
 }
 
 
+# ── 故障告警（独立运行时失败也要让人知道）──────────────────────────────────
+# 结构性失败默认压制推送（那是「今天没有可信结果」，不能推正常内容）；但**完全不出声**
+# 会让系统定时器下的用户永远不知道坏了。这里走一条独立告警：同因 72h 去重，恢复时发一条。
+ALERT_REPEAT_HOURS = 72
+
+
+def _alert_state_path(out_dir):
+    return out_dir / "alert_state.json"
+
+
+def _read_alert_state(out_dir):
+    try:
+        d = json.loads(_alert_state_path(out_dir).read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_alert_state(out_dir, state):
+    try:
+        p = _alert_state_path(out_dir)
+        tmp = str(p) + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, str(p))
+    except OSError:
+        pass
+
+
+def _short_reason(text, limit=80):
+    t = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not t:
+        return ""
+    return t if len(t) <= limit else t[:limit - 1] + "…"
+
+
+def alert_failure(out_dir, cfg, reason, now=None):
+    """结构性失败 / 发送失败时发一条告警（同因 72h 内不重复）。返回一句说明。"""
+    now = now or datetime.now()
+    reason = _short_reason(reason) or "原因不明"
+    st = _read_alert_state(out_dir)
+    same = st.get("key") == reason
+    if same:
+        try:
+            last = datetime.strptime(str(st.get("last_sent") or ""), "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            last = None
+        if last and (now - last) < timedelta(hours=ALERT_REPEAT_HOURS):
+            return "同因告警 %dh 内已发过，未重复" % ALERT_REPEAT_HOURS
+    text = "[Moodle ❌] 扫描失败：%s；今天没能检查更新。跑 mk doctor 看看。" % reason
+    import sender
+    ok, detail = sender.send_alert(text, title="Moodle 故障提醒", cfg=cfg)
+    _write_alert_state(out_dir, {
+        "key": reason, "last_sent": now.strftime("%Y-%m-%d %H:%M:%S"),
+        "count": (int(st.get("count") or 0) + 1) if same else 1,
+    })
+    return ("告警已发出：" if ok else "告警没发出去：") + _short_reason(detail, 60)
+
+
+def alert_recovery(out_dir, cfg):
+    """上一次发过故障告警、这次好了 → 发一条恢复通知并清掉告警状态。"""
+    st = _read_alert_state(out_dir)
+    if not st.get("key"):
+        return ""
+    import sender
+    text = "[Moodle ✅] 扫描恢复正常了（上次失败原因：%s）。" % _short_reason(st.get("key"), 60)
+    ok, detail = sender.send_alert(text, title="Moodle 恢复通知", cfg=cfg)
+    if ok:
+        try:
+            os.remove(str(_alert_state_path(out_dir)))
+        except OSError:
+            pass
+        return "恢复通知已发"
+    return "恢复通知没发出去：%s" % _short_reason(detail, 60)
+
+
 def classify(course, title, extra=""):
     hay = "%s %s" % (title, extra)
     hay = hay.lower()
@@ -259,7 +335,7 @@ def _apply_completion(scanner, scan_results, cfg):
                 warnings.append("❌ 「%s」写后回读仍是未完成 → 熔断本轮剩余勾选" % label)
                 failed.append("%s（回读不符）" % label)
                 continue
-            marked.append({"cmid": cmid, "name": label, "course": cname})
+            marked.append({"cmid": cmid, "name": label, "course": cname, "course_id": course_id})
             c_marked += 1
             time.sleep(1 + (cmid % 3))            # 串行 + 1~3 秒抖动，别像脚本扫射
         states_after, _ = scanner.get_course_completion(course_id)
@@ -308,10 +384,11 @@ def burst_sources(details, limit=BURST_LIMIT):
     return {s: n for s, n in counts.items() if n > limit}
 
 
-def collect(scanner, courses, cfg, do_download=True):
+def collect(scanner, courses, cfg, do_download=True, backfill=False):
     """返回 (items, unclassified, meta)。items 是 dict 列表。"""
     items, unclassified = [], []
     scan_ok, scan_expect, notes, warnings = [], [], [], []
+    baseline_cleared = False
     versioned_saves = []
     adopted_saves = []
     updated_saves = []
@@ -351,7 +428,8 @@ def collect(scanner, courses, cfg, do_download=True):
             res = scanner.scan_course(inf["id"], cname,
                                       download=do_download,
                                       download_dir=inf.get("path", "."),
-                                      course_code=resolve_course_code(inf, cname))
+                                      course_code=resolve_course_code(inf, cname),
+                                      first_run_baseline=bool(inf.get("baseline_pending")) and not backfill)
             return (k, cname, exp_lbl, res, None)
         except Exception as ex:
             return (k, cname, exp_lbl, None, ex)
@@ -369,6 +447,14 @@ def collect(scanner, courses, cfg, do_download=True):
             notes.append("扫描失败 %s: %s" % (key, err))
             continue
         scan_ok.append(exp_lbl)
+        if isinstance(courses.get(key), dict) and courses[key].pop("baseline_pending", None) is not None:
+            baseline_cleared = True
+        # 新接上的课第一轮只建基线（不下载历史文件，推送一行汇总）；--backfill 才补下载
+        if r.get("baseline_only"):
+            items.append({"bucket": "ATTACHED", "course": name, "title": "基线",
+                          "text": "[已接上] %s: 首次扫描只建基线（%d 项，未下载历史文件）· mk fresh --backfill 可补齐"
+                                  % (name, int(r.get("baseline_count") or 0))})
+            continue
         # 单课里的「某个文件没下到」是逐文件警告：信号里本来就没把它算成已下载，
         # 不该因此把整轮报告压掉（下一轮会自动重试那个文件）。
         warnings.extend(r.get("notes", []))
@@ -503,6 +589,12 @@ def collect(scanner, courses, cfg, do_download=True):
         except Exception as exc:                 # 勾选出问题绝不拖垮下载与推送
             completion = {"enabled": True, "error": str(exc), "warnings": ["❌ 环节异常：%s" % exc]}
 
+    if baseline_cleared:
+        try:
+            cs.save_courses(courses)
+        except Exception:
+            pass
+
     # 去重（同一条文本只留一次）
     seen, deduped = set(), []
     for it in items:
@@ -604,8 +696,8 @@ def render(mode, items, meta, cfg, out_dir):
     hidden = meta.get("hidden_items", 0)
     more = " · 另%d条见 %s" % (hidden, out_dir / "all_signals.txt") if hidden else ""
     times = cs.get_path(cfg, "delivery.schedule") or []
-    nxt = next_run(times)
-    nxt_txt = nxt.strftime("%m/%d %H:%M") if nxt else "（没设定时）"
+    nxt = next_run(times) if meta.get("show_next_run", True) else None
+    next_hint = " · 下次 %s" % nxt.strftime("%m/%d %H:%M") if nxt else ""
 
     if mode == "silent" and not items:
         return []  # 安静：什么都不说
@@ -622,12 +714,12 @@ def render(mode, items, meta, cfg, out_dir):
     if mode == "heartbeat":
         if items:
             lines += [it["text"] for it in items]
-            lines.append("[%s] 已扫%d课%s · 下次 %s" % (source_label, meta["scanned"], more, nxt_txt))
+            lines.append("[%s] 已扫%d课%s%s" % (source_label, meta["scanned"], more, next_hint))
         else:
             # 有逐文件警告时不能说「无新内容」——那是「没取到」，不是「没有」
             warn_n = len(meta.get("warnings") or [])
             head = "无新内容" if not warn_n else "有文件没同步成功（%d 个，见下）" % warn_n
-            lines.append("[%s] 已扫%d课 %s · 下次 %s" % (source_label, meta["scanned"], head, nxt_txt))
+            lines.append("[%s] 已扫%d课 %s%s" % (source_label, meta["scanned"], head, next_hint))
         return lines
 
     if mode == "urgent":
@@ -725,14 +817,15 @@ def attach_summary_item(info):
     return "[已接上] %s: 本学期新课（这门课暂时没有文件）→ %s" % (info["name"], path)
 
 
-def main(argv=None):
-    ap = argparse.ArgumentParser(add_help=True)
-    ap.add_argument("--dry-run", action="store_true", help="不下载、不写状态")
-    ap.add_argument("--no-download", action="store_true")
-    ap.add_argument("--json", action="store_true")
-    ap.add_argument("--quiet", action="store_true")
-    args = ap.parse_args(argv)
+def _exit_run(args, status, reason, code=2):
+    print(reason, file=sys.stderr)
+    if args.json:
+        print(json.dumps({"status": status, "error": reason if code else None,
+                          "notification": None, "dry_run": args.dry_run}, ensure_ascii=False))
+    return code
 
+
+def _run(args):
     cfg = cs.load_config()
     out_dir = cs.out_dir()
     mode = cs.get_path(cfg, "output.mode") or "heartbeat"
@@ -741,34 +834,38 @@ def main(argv=None):
     try:
         teams_sources = teams_sync.load_sources()
     except (OSError, ValueError) as exc:
-        print("❌ Teams 配置读取失败: %s" % exc, file=sys.stderr)
-        return 2
+        return _exit_run(args, "scan_failed", "❌ Teams 配置读取失败: %s" % exc)
     started = datetime.now()
 
     if courses and not REUSE:
-        print("❌ 无法复用抓取器，中止", file=sys.stderr)
-        return 2
+        return _exit_run(args, "scan_failed", "❌ 无法加载 Moodle 抓取器")
     active_teams = [info for info in teams_sources.values()
                     if isinstance(info, dict) and not info.get("mute")]
     if not courses and not active_teams:
-        print("❌ 尚未配置 Moodle 课程或 Teams 来源。跑 `mk add` / `mk setup`，或参考 references/TEAMS-SYNC.md", file=sys.stderr)
-        return 2
+        return _exit_run(args, "scan_failed", "❌ 尚未配置来源。请运行 mk login 或配置 Teams 本地来源。")
 
     scanner = None
     if courses:
         try:
             scanner = MoodleClient()
         except SystemExit as e:
-            print(str(e), file=sys.stderr)
-            return 2
+            return _exit_run(args, "login_failed", str(e))
+        from moodle_bitwarden import BitwardenError
 
-        with contextlib.redirect_stdout(sys.stderr if args.json else sys.stdout):
-            logged_in = scanner.login()
+        reason = "未能确认学校 Moodle 登录。请检查凭据、网络或学校登录方式。"
+        try:
+            with contextlib.redirect_stdout(sys.stderr if args.json else sys.stdout):
+                logged_in = scanner.login()
+        except BitwardenError as exc:
+            logged_in, reason = False, str(exc)
+        except Exception as exc:
+            logged_in, reason = False, "连接学校 Moodle 失败（%s）。" % type(exc).__name__
         if not logged_in:
-            print("❌ 登录失败：账号或密码不对（mk doctor 看怎么修）", file=sys.stderr)
             if not args.dry_run:
                 _write_last_run(out_dir, started, "login_failed", [], mode)
-            return 2
+                if not args.report_only and not cs.get_path(cfg, "advanced.paused"):
+                    alert_failure(out_dir, cfg, reason)
+            return _exit_run(args, "login_failed", "❌ " + reason)
 
     # 代号查证：还没确认代号的课（课名里没有、Moodle 官方编号为空）→ 到课程资料里找
     # 「Course Code」字段（老师传的 syllabus），找到就记下来并从下一轮起不再查。
@@ -817,10 +914,12 @@ def main(argv=None):
 
     with contextlib.redirect_stdout(sys.stderr if args.json else sys.stdout):
         items, unclassified, meta = collect(
-            scanner, courses, cfg, do_download=not (args.dry_run or args.no_download))
+            scanner, courses, cfg, do_download=not (args.dry_run or args.no_download),
+            backfill=bool(getattr(args, "backfill", False)))
 
     meta["attach_notes"] = attach_notes
     meta["code_notes"] = code_notes
+    meta["show_next_run"] = not (args.report_only or args.dry_run)
     for info in reversed(attached):
         items.insert(0, {"bucket": "ATTACHED", "text": attach_summary_item(info)})
 
@@ -839,6 +938,17 @@ def main(argv=None):
         if mode != "full" and len(lines) >= max_lines:
             lines = lines[:max(max_lines - 1, 0)]
         lines.append(warn_line)
+    # 未命中的条目（公告/通知…）不能让没有 Agent 的用户永远看不到：默认最多补 3 行。
+    if unclassified and mode in ("heartbeat", "digest", "full", "silent"):
+        u_lines = []
+        for u in unclassified[:3]:
+            t = _short_reason((u or {}).get("text"), 120)
+            if t:
+                u_lines.append("[待判断] %s" % t)
+        if len(unclassified) > 3:
+            u_lines.append("[待判断] 另有 %d 条见 out/unclassified_moodle.json" % (len(unclassified) - 3))
+        room = len(u_lines) if mode == "full" else max(max_lines - len(lines), 0)
+        lines += u_lines[:room]
     if mode != "full":
         # 心跳/日报标题也计入五行契约。
         lines = lines[:max_lines]
@@ -875,25 +985,49 @@ def main(argv=None):
     # 逐文件的 ⚠ 警告照常投递 —— 2026-10-02 踩过：一个被 OneDrive 锁住的 PDF
     # 加一条本地改动过的文件，让当天 149 个已下载文件全都没报出去。
     status, exit_code = "ok", 0
+    notification = None
+    error = None
     delivery = "试跑，不发送" if args.dry_run else "无内容，未发送"
     if meta["missing"] or meta["notes"]:
         status, exit_code = "scan_failed", 2
         delivery = "❌ 扫描校验失败，未发送"
-    elif not args.dry_run:
+        error = _short_reason("；".join(meta["notes"]) or course_check, 160)
+    elif args.dry_run:
+        notification = "\n".join(lines) or None
+    else:
         import sender
-        channel, _why = sender.detect_channel(cfg)
         if cs.get_path(cfg, "advanced.paused"):
             status, delivery = "paused", "已暂停推送"
         elif not cs.get_path(cfg, "delivery.weekend") and started.weekday() >= 5:
             delivery = "周末不推送"
-        elif channel == "none":
-            delivery = "通道 none，未发送"
-        elif lines and lines != ["[SILENT]"]:
-            sent, delivery = sender.send_text("\n".join(lines), title="Moodle 学业提醒",
-                                              channel=channel, cfg=cfg)
-            if not sent:
-                status, exit_code = "send_failed", 1
-                delivery = "❌ " + delivery
+        elif args.report_only:
+            notification = "\n".join(lines) or None
+            delivery = "已生成通知，等待外部投递" if notification else delivery
+        else:
+            channel, _why = sender.detect_channel(cfg)
+            if channel == "none":
+                delivery = "通道 none，未发送"
+            elif lines:
+                sent, delivery = sender.send_text("\n".join(lines), title="Moodle 学业提醒",
+                                                  channel=channel, cfg=cfg)
+                if not sent:
+                    status, exit_code = "send_failed", 1
+                    delivery = "❌ " + delivery
+                    error = delivery
+    # 故障告警 / 恢复通知：独立运行（系统定时器）时也知道坏没坏
+    alert_note = ""
+    paused = bool(cs.get_path(cfg, "advanced.paused"))
+    if not args.dry_run and not args.report_only:
+        if status in ("scan_failed", "send_failed"):
+            if paused:
+                alert_note = "已暂停，未发告警"
+            else:
+                why = ("; ".join(meta.get("notes") or [])
+                       or ("缺课 " + ",".join(meta.get("missing") or []))
+                       or delivery)
+                alert_note = alert_failure(out_dir, cfg, why)
+        elif status == "ok" and not paused:
+            alert_note = alert_recovery(out_dir, cfg)
     # 完成度（勾 Done）：逐条可追溯；跳过类只记报告，真失败必须透出（静默 ≠ 没事）
     comp = meta.get("completion") or {}
     if comp.get("enabled"):
@@ -934,9 +1068,15 @@ def main(argv=None):
         # 定时任务里的 Agent 只看得到 stdout，报告文件它看不到
         print("接课 ❌ " + "；".join(str(x) for x in meta["attach_notes"][:3]))
     verify_report.append("投递: " + delivery)
+    if alert_note:
+        verify_report.append("告警: " + alert_note)
     (report_dir / "verify_report.txt").write_text("\n".join(verify_report), encoding="utf-8")
     if not args.dry_run:
-        _write_last_run(out_dir, started, status, shown, mode, delivery, warnings=len(warn_items))
+        _undo_bits = [{"cmid": m.get("cmid"), "name": m.get("name"),
+                       "course": m.get("course"), "course_id": m.get("course_id")}
+                      for m in (comp.get("marked") or []) if m.get("cmid") is not None]
+        _write_last_run(out_dir, started, status, shown, mode, delivery, warnings=len(warn_items),
+                        extra={"completion_marked": _undo_bits})
     elif not args.quiet and not args.json:
         print("（试跑：产出写在 %s，正常扫描的记录一个字都没动）" % report_dir)
     if exit_code:
@@ -954,6 +1094,8 @@ def main(argv=None):
             "dry_run": args.dry_run,
             "delivery": delivery,
             "status": status,
+            "notification": notification,
+            "error": error,
         }, ensure_ascii=False, indent=2))
         return exit_code
 
@@ -974,9 +1116,9 @@ def main(argv=None):
     return exit_code
 
 
-def _write_last_run(out_dir, started, status, shown, mode, delivery="", warnings=0):
+def _write_last_run(out_dir, started, status, shown, mode, delivery="", warnings=0, extra=None):
     try:
-        (out_dir / "last_run.json").write_text(json.dumps({
+        rec = {
             "time": started.strftime("%Y-%m-%d %H:%M"),
             "status": status,
             "mode": mode,
@@ -985,9 +1127,37 @@ def _write_last_run(out_dir, started, status, shown, mode, delivery="", warnings
             "summary": delivery or status,
             # 谁跑的：空 = 定时任务；fresh = 手动完整重扫（mk fresh）
             "source": (os.environ.get("MOODLE_KILLER_SOURCE") or "").strip(),
-        }, ensure_ascii=False, indent=2), encoding="utf-8")
+        }
+        if extra:
+            rec.update(extra)
+        (out_dir / "last_run.json").write_text(json.dumps(rec, ensure_ascii=False, indent=2),
+                                               encoding="utf-8")
     except Exception:
         pass
+
+
+def main(argv=None):
+    """带运行锁的入口：同一时间只允许一轮扫描（防定时器与手动扫描撞车）。"""
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dry-run", action="store_true", help="不下载、不写正式状态")
+    ap.add_argument("--no-download", action="store_true")
+    ap.add_argument("--backfill", action="store_true", help="下载新接课程的历史课件")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--quiet", action="store_true")
+    ap.add_argument("--report-only", action="store_true", help="输出 JSON，由调用方负责投递")
+    args = ap.parse_args(argv)
+    args.json = args.json or args.report_only
+    try:
+        import run_lock
+        lock, why = run_lock.acquire(cs.home() / "run.lock")
+    except (ImportError, OSError) as exc:
+        return _exit_run(args, "scan_failed", "❌ 运行锁不可用（%s）" % type(exc).__name__)
+    if lock is None:
+        return _exit_run(args, "skipped", "⏭ " + why, code=0)
+    try:
+        return _run(args)
+    finally:
+        lock.release()
 
 
 if __name__ == "__main__":

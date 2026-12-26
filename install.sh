@@ -34,12 +34,14 @@ esac
 
 WANT_PY=""
 DRY=0
+CLI_ONLY=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) DRY=1 ;;
+    --cli-only) CLI_ONLY=1 ;;
     --python) shift; WANT_PY="${1:-}" ;;
     --python=*) WANT_PY="${1#--python=}" ;;
-    *) die "不认识的参数：$1（可用：--dry-run / --python <路径>）" ;;
+    *) die "不认识的参数：$1（可用：--dry-run / --cli-only / --python <路径>）" ;;
   esac
   shift
 done
@@ -94,21 +96,21 @@ if [ -n "$PY" ]; then
 fi
 
 if [ "$DRY" = "1" ]; then
-  say "  （dry-run）会：① 建一个专属环境并装依赖 ② 复制到各助手的技能目录 ③ 生成 mk / mkgui 快捷命令"
+  say "  （dry-run）会安装本地应用、专属环境和 mk 命令。"
+  if [ "$CLI_ONLY" = "0" ]; then say "  同时复制助手技能。"; fi
   exit 0
 fi
 
 say ""
-say "== 2/3 装到你的助手（含运行环境）=="
-# 剩下的活交给 mk install：它负责建专属环境、铺技能副本、生成快捷命令、更新定时任务，
-# 而且是「先建后切、失败可逆」的 —— 中途出问题会回到切换前的状态。
-"$PY" "$SCRIPTS/mk.py" install || die "安装失败。上面的输出写了卡在哪一步；修好后重跑 ./install.sh"
+say "== 2/3 安装本地应用（含运行环境）=="
+if [ "$CLI_ONLY" = "1" ]; then set -- --cli-only; fi
+"$PY" "$SCRIPTS/mk.py" install "$@" || die "安装失败。上面的输出写了卡在哪一步；修好后重跑 ./install.sh"
 
 say ""
 say "== 3/3 下一步 =="
 say "  mkgui        打开桌面工具栏（点按钮就能用）"
 say "  mk           看现在什么情况"
-say "  mk quick-setup  极速配置（只给学号密码）"
+say "  mk login     在你自己的终端登录 Moodle"
 say "  mk test      试跑一次（不推送）"
 say ""
 say "  新开一个终端窗口，让 mk / mkgui 生效。"

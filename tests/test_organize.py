@@ -529,6 +529,35 @@ class OrganizeTests(IsolatedTest):
                  if it["name"] == "Lecture Notes (2026/09) / PDE2609 - Lecture 1.pdf"]
         self.assertEqual(items[0]["status"], "已在位")
 
+    def test_orphan_in_fallback_bucket_is_only_rescued_when_asked(self):
+        """真机两次踩到（2026-10-20）：老文件被丢进 Other 之后没有归属记录 → 永远不动
+        （MAT211 的讲义、MPU3322 的 MODULE 3）。默认仍然不动，`--adopt-orphans` 才搬。"""
+        (self.course / "Other").mkdir()
+        shutil.move(str(self.course / "MAT301-Course-Information.pdf"),
+                    str(self.course / "Other" / "MAT301-Course-Information.pdf"))
+        items = [it for it in self.plan() if it["name"] == "Course-Information"]
+        self.assertEqual(items[0]["status"], "跳过")
+        self.assertIn("认不出是谁放的", items[0]["why"])
+        items = [it for it in og.plan(cs.load_courses(), cs.load_config(), adopt_orphans=True)
+                 if it["name"] == "Course-Information"]
+        self.assertEqual(items[0]["status"], "待搬")
+        self.assertEqual(os.path.relpath(os.path.dirname(items[0]["dst"]), str(self.course)),
+                         "General")
+        result, _manifest = og.apply_plan(items, out_dir=cs.out_dir())
+        self.assertEqual(result["failed"], [])
+        self.assertTrue((self.course / "General" / "MAT301-Course-Information.pdf").exists())
+
+    def test_orphan_rescue_never_touches_the_users_own_folders(self):
+        # 用户自建目录（笔记/、R/…）里的东西，就算判得出类别也不许搬
+        mine = self.course / "笔记"
+        mine.mkdir()
+        shutil.move(str(self.course / "MAT301-Course-Information.pdf"),
+                    str(mine / "MAT301-Course-Information.pdf"))
+        items = [it for it in og.plan(cs.load_courses(), cs.load_config(), adopt_orphans=True)
+                 if it["name"] == "Course-Information"]
+        self.assertEqual(items[0]["status"], "跳过")
+        self.assertTrue((mine / "MAT301-Course-Information.pdf").exists())
+
 
 # ── 初始化时把规则写进配置（用户要求「之后 No Agent 自动执行」）──────────────
 class BucketFreezeTests(IsolatedTest):

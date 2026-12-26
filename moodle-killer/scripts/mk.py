@@ -24,6 +24,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -64,12 +65,7 @@ def _fmt(val):
 
 
 def _mask(val):
-    s = str(val or "")
-    if not s:
-        return "（没填）"
-    if len(s) <= 4:
-        return "****"
-    return s[:2] + "****" + s[-2:]
+    return "（已设置）" if val else "（没填）"
 
 
 # ── status ─────────────────────────────────────────────────────────────────
@@ -85,6 +81,7 @@ def cmd_status(args):
     mode = cs.get_path(cfg, "output.mode")
     ch = cs.get_path(cfg, "delivery.channel")
     times = cs.get_path(cfg, "delivery.schedule") or []
+    auth = cs.get_path(cfg, "moodle.auth")
 
     if args.json:
         print(json.dumps({
@@ -92,6 +89,7 @@ def cmd_status(args):
             "credentials": cs.credentials_ok(cfg),
             "moodle_url": cs.get_path(cfg, "moodle.url"),
             "moodle_user": cs.get_path(cfg, "moodle.user"),
+            "moodle_auth": auth,
             "courses": [{"key": k, "name": v.get("name"), "path": v.get("path"),
                          "mute": bool(v.get("mute"))} for k, v in courses.items()],
             "teams_sources": [{"key": k, "name": v.get("name", k), "source": v.get("source"),
@@ -116,6 +114,8 @@ def cmd_status(args):
 
     if not courses and teams_sources:
         print("\n  账号      Moodle 未配置（仅 Teams 本地来源）")
+    elif auth == "bitwarden":
+        print("\n  账号      %s ｜ Bitwarden" % cs.get_path(cfg, "moodle.url"))
     else:
         creds = "已填" if cs.credentials_ok(cfg) else "缺"
         print("\n  账号      %s ｜ %s ｜ %s" % (
@@ -142,7 +142,7 @@ def cmd_status(args):
     ch_label = cs.CHANNEL_LABELS.get(real_ch, real_ch)
     if why:
         ch_label += "（%s）" % why
-    print("\n  推送      每天 %s ｜ %s ｜ 周末%s" % (
+    print("\n  推送设置  %s ｜ %s ｜ 周末%s" % (
         ", ".join(times) or "（没设）", ch_label,
         "推" if cs.get_path(cfg, "delivery.weekend") else "不推"))
     print("  风格      %s（%s）" % (cs.MODE_LABELS.get(mode, mode), mode))
@@ -169,7 +169,7 @@ def cmd_status(args):
 
     inst = _install_info()
     if inst:
-        print("  安装位置  %s" % "、".join(_harness_labels(inst.get("harnesses", []))))
+        print("  安装位置  %s" % (inst.get("app") or "、".join(_harness_labels(inst.get("harnesses", [])))))
     print(_c("90", "\n  想改哪项：mk set <项目> <值>    看全部项目：mk set\n"))
     return 0
 
@@ -224,7 +224,7 @@ def cmd_set(args):
             print(_c("90", "\n  例：mk set 按类型 true ｜ mk set 保留天数 60 ｜ mk set 严格 false"))
             print(_c("90", "  其他项：mk set\n"))
         else:
-            print(_c("90", "\n  例：mk set 时间 07:00 ｜ mk set output silent ｜ mk set 密码 xxx"))
+            print(_c("90", "\n  例：mk set 时间 07:00 ｜ mk output silent ｜ mk login"))
             print(_c("90", "  高级项（按类型分文件夹等）：mk set --advanced\n"))
         return 0
 
@@ -246,6 +246,19 @@ def cmd_set(args):
             print("例：" + meta["example"])
         return 0
 
+    if cs.get_path(cfg, "moodle.auth") == "bitwarden" and dotted in ("moodle.user", "moodle.password"):
+        bad("当前登录由 Bitwarden 提供。请在密码库里更新该条目。")
+        return 2
+    if args.value == "-" and cs.KEY_META.get(dotted, {}).get("type") == "secret":
+        import getpass
+        if not sys.stdin.isatty():
+            bad("请在自己的本机终端输入这个值。")
+            return 2
+        try:
+            args.value = getpass.getpass("输入新的值（不显示）: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\n已取消。")
+            return 130
     try:
         val = cs.coerce(dotted, args.value)
     except (ValueError, TypeError) as e:
@@ -253,10 +266,12 @@ def cmd_set(args):
         return 2
     cs.set_path(cfg, dotted, val)
     cs.save_config(cfg)
-    ok("%s → %s" % (cs.KEY_META.get(dotted, {}).get("label", dotted), _fmt(val)))
+    meta = cs.KEY_META.get(dotted, {})
+    display = "已更新" if meta.get("type") == "secret" else _fmt(val)
+    ok("%s → %s" % (meta.get("label", dotted), display))
 
     if dotted == "delivery.schedule":
-        _sync_scheduler(times=val)
+        _sync_scheduler()
     if dotted == "moodle.password" or dotted == "moodle.user" or dotted == "moodle.url":
         okk, msg = _quick_login()
         print(("   ✅ " if okk else "   ❌ ") + msg)
@@ -327,21 +342,24 @@ def cmd_add(args):
         return 2
 
     courses = cs.load_courses()
-    base = os.path.expanduser(cs.get_path(cfg, "download.root") or "~/School")
+    base = cs.download_root(cfg)
     added, missed = [], []
     for name in args.names:
-        hit = None
-        for c in found:
-            if name.lower() in (c.get("name") or "").lower():
-                hit = c
-                break
-        if hit is None:
+        matches = [c for c in found if name == str(c["id"])]
+        if not matches:
+            matches = [c for c in found if name.lower() in c["name"].lower()]
+        if len(matches) != 1:
             missed.append(name)
+            if matches:
+                warn("匹配到多门课，请用课程 ID：%s" % "、".join(str(c["id"]) for c in matches))
             continue
+        hit = matches[0]
         key = _slug(hit["name"], hit.get("id"))
-        courses.setdefault(key, {})
+        if key in courses and str(courses[key].get("id")) != str(hit["id"]):
+            key += "_%s" % hit["id"]
+        if key not in courses:
+            courses[key] = {"baseline_pending": not cs.state_path(hit["id"]).exists()}
         courses[key].update({"id": hit["id"], "name": hit["name"]})
-        courses[key].setdefault("path", os.path.join(base, hit["name"], ""))
         courses[key].setdefault("mute", False)
         # 命名规则要用的课程代号与 Moodle 短名：课名里抠（MAT203）优先，抠不到用短名（AAI）
         if hit.get("shortname"):
@@ -349,6 +367,7 @@ def cmd_add(args):
         code = resolve_course_code(hit, hit["name"])
         if code:
             courses[key].setdefault("code", code)
+        courses[key].setdefault("path", os.path.join(base, cs.render_folder_name(courses[key], cfg=cfg), ""))
         cs.unignore_course(hit["id"])                 # 手动加回来 = 撤出「不再自动接上」名单
         added.append(hit["name"])
     cs.save_courses(courses)
@@ -402,12 +421,8 @@ def _quick_login():
         return False, "登录检查失败：%s" % e
 
 
-def _sync_scheduler(times=None):
-    """时间改了，顺手把系统定时器也改掉（不让配置和现实脱节）。
-
-    但如果已经挂在 Agent 侧（Hermes 定时任务）上，就绝不再装一个系统定时器——
-    两个调度源同时跑会互相抢：先跑的那个把新文件记成「已看过」，后跑的就只剩「无新内容」。
-    """
+def _sync_scheduler():
+    """更新已启用的系统排期。外部调度仍由用户在宿主中管理。"""
     try:
         import onboarding
     except Exception as e:
@@ -416,6 +431,9 @@ def _sync_scheduler(times=None):
     nxt = _hermes_cron_next_run()
     if nxt:
         print(_c("90", "   ✅ 已挂在 Hermes 定时任务上（下次 %s），不另装系统定时器（避免双跑抢信号）" % nxt))
+        return
+    if ps.scheduler_status()[0] != "ok":
+        print("   已保存时间。系统定时可用 mk schedule auto 启用；外部任务请在原平台改时间。")
         return
     try:
         okk, msg = onboarding.install_schedule("auto")
@@ -523,7 +541,7 @@ def _set_or_show(dotted, value, label, extra=None):
     cs.save_config(cfg)
     ok("%s → %s" % (label, _fmt(val)))
     if dotted == "delivery.schedule":
-        _sync_scheduler(times=val)
+        _sync_scheduler()
     return 0
 
 
@@ -901,7 +919,7 @@ def cmd_test(args):
         cmd.append("--json")
     env = dict(os.environ)
     env["MOODLE_KILLER_TEST"] = "1"
-    print(_c("90", "  试跑中（不会真的推送）…\n"))
+    print(_c("90", "  试跑中（不会真的推送）…\n"), file=sys.stderr if args.json else sys.stdout)
     p = subprocess.run(cmd, env=env)
     return p.returncode
 
@@ -915,22 +933,27 @@ def cmd_fresh(args):
     """
     script = os.path.join(HERE, "moodle_prep.py")
     # flush：不刷的话这行会被缓冲到子进程输出之后，看起来像先跑后说
-    say = (lambda *a: print(*a, flush=True, file=sys.stderr)) if args.json else \
+    report_only = getattr(args, "report_only", False)
+    json_output = args.json or report_only
+    say = (lambda *a: print(*a, flush=True, file=sys.stderr)) if json_output else \
         (lambda *a: print(*a, flush=True))
-    before = _cron_next_run_at()
-    say(_c("90", "  完整重扫中（真登录 / 真下载 / 真勾 Done，跟早上同一套；不碰定时器）…\n"))
-    cmd = [sys.executable or "python3", script] + (["--json"] if args.json else [])
+    before = "" if report_only else _cron_next_run_at()
+    if not report_only:
+        say(_c("90", "  正在扫描、下载新课件并更新本地状态…\n"))
+    cmd = [sys.executable or "python3", script] + (["--json"] if json_output else [])
+    if report_only:
+        cmd.append("--report-only")
+    if getattr(args, "backfill", False):
+        cmd.append("--backfill")
     env = dict(os.environ)
     env["MOODLE_KILLER_SOURCE"] = "fresh"  # 记进 last_run.json：这一趟是手动重扫
     code = subprocess.run(cmd, env=env).returncode
-    after = _cron_next_run_at()
     if before:
+        after = _cron_next_run_at()
         if after == before:
             say(_c("90", "\n  ✅ 定时名额没动：下次仍然 %s" % after))
         else:
             say(_c("33", "\n  ⚠️ 定时排期变了：%s → %s，跑 mk doctor 看一眼" % (before, after)))
-    say(_c("90", "  这一趟已经把新内容记成「已看过」：下次定时照跑，但可能只剩一句心跳——"))
-    say(_c("90", "  所以这一轮的信号就是今天要算数的那份，别让它只留在终端里。"))
     return code
 
 
@@ -1097,7 +1120,7 @@ def cmd_organize(args):
     except Exception as exc:
         print(_c("90", "  归属登记跳过：%s" % exc))
 
-    items = og.plan(courses, cfg)
+    items = og.plan(courses, cfg, adopt_orphans=bool(getattr(args, "adopt_orphans", False)))
     counts = og.summarize(items)
     todo = [it for it in items if it["status"] == "待搬"]
 
@@ -1128,6 +1151,11 @@ def cmd_organize(args):
     print(_c("1", "\n  清单（源文件 → 目标文件夹，同卷原子移动、搬完核对哈希）："))
     for line in og.preview_lines(items):
         print(line)
+    stuck = [it for it in items if it["status"] == "跳过"
+             and "认不出是谁放的" in str(it.get("why") or "")]
+    if stuck and not getattr(args, "adopt_orphans", False):
+        print(_c("90", "  其中 %d 个是「Other 里放错了、但没有归属记录」的老文件："
+                       "mk organize --adopt-orphans 会把它们也列进清单" % len(stuck)))
     if not getattr(args, "apply", False):
         print(_c("90", "\n  一个字节都还没动。确认要搬：mk organize --apply --yes"))
         print(_c("90", "  （搬之前会写一份清单到 out/，随时 mk organize --undo <清单> 原路搬回）\n"))
@@ -1217,16 +1245,18 @@ def cmd_doctor(args):
     if not courses and teams_sources:
         add("skip", "Moodle 账号", "未配置 Moodle 课程，仅扫描 Teams 本地来源")
     elif cs.credentials_ok(cfg):
-        add("ok", "账号信息", "%s @ %s" % (cs.get_path(cfg, "moodle.user"), cs.get_path(cfg, "moodle.url")))
+        auth = cs.get_path(cfg, "moodle.auth")
+        who = "Bitwarden" if auth == "bitwarden" else cs.get_path(cfg, "moodle.user")
+        add("ok", "账号信息", "%s @ %s" % (who, cs.get_path(cfg, "moodle.url")))
     else:
-        add("bad", "账号信息", "没填全", "mk set 账号 xxx / mk set 密码 xxx")
+        add("bad", "账号信息", "没填全", "在本机终端运行 mk login")
 
     # 4 登录
     if not courses and teams_sources:
         add("skip", "登录测试", "仅 Teams 本地来源，不需要 Moodle 登录")
     elif cs.credentials_ok(cfg):
         okk, msg = onboarding.verify_login(cfg)
-        add("ok" if okk else "bad", "登录测试", msg, "" if okk else "核对学号/密码，或先手动登录一次网站")
+        add("ok" if okk else "bad", "登录测试", msg, "" if okk else "在本机检查凭据或学校登录方式")
     else:
         add("skip", "登录测试", "跳过（账号没填）")
 
@@ -1327,19 +1357,37 @@ def cmd_doctor(args):
             import moodle_client as mc
             import organize as og
             rules, fallback = mc.bucket_rules(cfg)
-            plan_items = og.plan(courses, cfg)
-            counts = og.summarize(plan_items)
-            pending = counts.get("待搬", 0)
-            detail = "bucket：%d 个类别桶（%s…），判不出的进「%s」" % (
-                len(rules), "、".join(list(rules)[:3]), fallback)
+            # 一遍走完：既数「平铺待归位」，也数「落在兜底桶、判得出类别、但没有归属记录」的
+            # 老文件（2026-10-20 两次真机踩到：MAT211 讲义、MPU3322 MODULE 3 卡在 Other 十天）
+            plan_items = og.plan(courses, cfg, adopt_orphans=True)
+            orphans = [it for it in plan_items
+                       if it["status"] == "待搬" and "放错了" in str(it.get("why") or "")]
+            pending = len([it for it in plan_items
+                           if it["status"] == "待搬" and "放错了" not in str(it.get("why") or "")])
+            per_course = cs.bucket_rules_by_course(cfg) or {}
+            own = sorted({str(b) for m in per_course.values() if isinstance(m, dict)
+                          for b in m if str(b) not in rules})
+            extra_courses = sorted({str(c) for c, m in per_course.items()
+                                    if isinstance(m, dict) and any(m.values())})
+            detail = "bucket：%d 个类别桶（%s…）" % (
+                len(rules), "、".join([str(n) for n in list(rules)[:3] if str(n) not in own]))
+            if own:
+                detail += "，另有按课程建的 %s" % "、".join(own)
+            if extra_courses:
+                detail += "，%s 有专属关键词" % "、".join(extra_courses[:3])
+            detail += "，判不出的进「%s」" % fallback
         except Exception as exc:
-            pending = 0
+            pending, orphans = 0, []
             detail = "bucket（规则读不出来：%s）" % exc
         if pending:
             add("warn", "课内编排", detail + "，还有 %d 个旧文件平铺着" % pending,
                 "跑 mk buckets 看规则、mk organize 看清单（都只预览），确认后 mk organize --apply --yes")
         else:
             add("ok", "课内编排", detail + "，没有待归位的旧文件")
+        if orphans:
+            add("warn", "兜底桶里有 %d 个放错的老文件" % len(orphans),
+                "、".join(os.path.basename(it["src"])[:28] for it in orphans[:3]),
+                "它们能判得出该去哪个桶、只是没有归属记录 → mk organize --adopt-orphans 先看清单再搬")
 
     # 归属记忆：老师更新时是「就地换一份」还是「多出一份」，全看这张表
     try:
@@ -1373,12 +1421,22 @@ def cmd_doctor(args):
         if missing:
             add("bad", "推送通道 %s" % ch, "缺 %s" % "、".join(missing),
                 "mk set %s <值>" % missing[0])
+        elif ch in ("hermes", "whatsapp"):
+            add("warn", "推送通道 %s" % ch,
+                "只在 Agent 投递时可用（脚本不直发）；系统定时器直接跑时不会发出",
+                "没有 Agent 投递就 mk channel ntfy / telegram / webhook / local")
         else:
             add("ok", "推送通道", cs.CHANNEL_LABELS.get(ch, ch))
 
     # 8 定时器
     sched = _scheduler_status()
     add(sched[0], "定时任务", sched[1], sched[2])
+    try:
+        if ps.scheduler_status()[0] == "ok" and _hermes_cron_next_run():
+            add("bad", "调度冲突", "同时存在系统定时器和 Hermes 定时任务 → 会双跑、重复推送",
+                "二选一：mk schedule off（保留 Hermes）或删掉 Hermes 那条任务")
+    except Exception:
+        pass
 
     # 9 状态文件
     if courses:
@@ -1397,7 +1455,8 @@ def cmd_doctor(args):
     # 11 安装位置
     inst = _install_info()
     if inst:
-        add("ok", "已装到的位置", "、".join(_harness_labels(inst.get("harnesses", []))) or "(未知)")
+        add("ok", "已装到的位置",
+            inst.get("app") or "、".join(_harness_labels(inst.get("harnesses", []))) or "(未知)")
     else:
         add("warn", "还没装到任何助手", "只在仓库里跑",
             "让 Agent 把这个文件夹装成技能（它会自己找目录），或跑 install.sh / install.ps1")
@@ -1503,6 +1562,9 @@ def cmd_schedule(args):
     v = args.value.lower()
     if v in ("off", "关", "停"):
         removed = _remove_scheduler()
+        if not ps.in_sandbox() and ps.scheduler_status()[0] == "ok":
+            bad("仍检测到系统定时任务。请在系统调度器中检查并关闭，再切换到外部任务。")
+            return 1
         ok("已移除定时任务" + ("（%s）" % removed if removed else ""))
         return 0
     okk, msg = onboarding.install_schedule(v)
@@ -1740,7 +1802,16 @@ def cmd_install(args):
     import harness_install
     names = list(getattr(args, "only", None) or []) or (
         [getattr(args, "harness", None)] if getattr(args, "harness", None) else None)
-    targets = harness_install._target_dirs(names=names)
+    cli_only = getattr(args, "cli_only", False)
+    if cli_only and (names or args.all or args.no_env):
+        bad("--cli-only 只能与 --python 一起使用。")
+        return 2
+    if args.all and not names:
+        names = harness_install.ALL_AGENTS
+    if names and any(name not in harness_install.ALL_AGENTS for name in names):
+        bad("未知的技能安装目标。可选：%s" % "、".join(harness_install.ALL_AGENTS))
+        return 2
+    targets = [] if cli_only else harness_install._target_dirs(names=names)
     if getattr(args, "no_env", False):
         # 不建专属环境：就用现在这个解释器（但版本也得过关）
         import platform_support as _ps
@@ -1755,8 +1826,14 @@ def cmd_install(args):
         for name, path in _ps.write_shims():
             print("  ✅ %s → %s" % (name, path))
         return 0
-    ok, lines = bootstrap.bootstrap(explicit=getattr(args, "python", "") or None,
-                                    targets=targets)
+    src = cs.SKILL_DIR
+    if src == cs.app_dir().resolve():
+        src = harness_install.get_source_dir()
+    interpreter = getattr(args, "python", "")
+    if not interpreter and sys.prefix == sys.base_prefix:
+        interpreter = sys.executable
+    ok, lines = bootstrap.bootstrap(explicit=interpreter or None,
+                                    targets=targets, skill_dir=src)
     for line in lines:
         print("  " + line)
     print()
@@ -1772,12 +1849,12 @@ def cmd_update(args):
     import harness_install
     info = harness_install.load_install_json()
     src_dir = Path(info.get("skill_dir") or cs.SKILL_DIR)
-    repo = src_dir.parent if src_dir.name == "moodle-killer" else src_dir
-    if not (repo / ".git").is_dir():
-        if (cs.REPO_ROOT / ".git").is_dir():
+    repo = src_dir.parent
+    if not (repo / ".git").exists():
+        if (cs.REPO_ROOT / ".git").exists():
             repo = cs.REPO_ROOT
         else:
-            bad("未找到原始 Git 仓库，无法自动执行 git pull。请前往 GitHub 下载最新版本覆盖：\n  https://github.com/ClarenceXMUM/Moodle-killer")
+            bad("未找到原始 Git 仓库。请重新克隆 https://github.com/ClarenceXMUM/Moodle-killer，再运行该仓库的安装脚本。")
             return 1
 
     print(_c("90", "  正在检查并从 GitHub 拉取最新版本 (%s)…" % repo))
@@ -1791,8 +1868,16 @@ def cmd_update(args):
         ok("当前已是最新版本！")
     else:
         ok("代码已更新：%s" % out.splitlines()[-1])
-    harness_install.install()
-    return 0
+    installer = repo / "moodle-killer" / "scripts" / "mk.py"
+    interpreter = info.get("python") or sys.executable
+    if not Path(interpreter).is_file():
+        interpreter = sys.executable
+    command = [interpreter, str(installer), "install"]
+    if info.get("app") and not info.get("dirs"):
+        command.append("--cli-only")
+    elif info.get("harnesses"):
+        command.extend(["--only", *info["harnesses"]])
+    return subprocess.run(command).returncode
 
 
 def cmd_uninstall(args):
@@ -1868,9 +1953,198 @@ def cmd_quick_setup(args):
             print("  ✅ 已把类别桶规则写进配置（%s）" % cs.config_path())
     except Exception:
         pass
-    return onboarding.quick_setup(username=args.user, password=args.password,
+    pwd = args.password
+    if getattr(args, "password_stdin", False):
+        pwd = (sys.stdin.readline() or "").strip()
+    elif pwd and not args.json:
+        print("  ⚠️ 用 -p 传密码会留在 shell 历史 / 进程列表里；下次改用 `mk login` 或 --password-stdin",
+              file=sys.stderr)
+    return onboarding.quick_setup(username=args.user, password=pwd,
                                   url=args.url, root=args.root,
                                   as_json=args.json)
+
+
+def cmd_login(args):
+    """交互式登录：账号密码由用户在自己的终端输入（密码不显示）。
+
+    这是给普通用户的默认入口：密码既不进聊天记录，也不进 shell 历史 / 进程列表。
+    """
+    import getpass
+    cfg = cs.load_config()
+    cur_user = cs.get_path(cfg, "moodle.user") or ""
+    cur_url = cs.get_path(cfg, "moodle.url") or ""
+    use_keychain = cs.get_path(cfg, "moodle.auth") == "macos-keychain"
+    vault_item = args.bitwarden
+    if not vault_item and cs.get_path(cfg, "moodle.auth") == "bitwarden":
+        vault_item = cs.get_path(cfg, "moodle.bitwarden_item")
+        if not vault_item:
+            bad("缺少 Bitwarden 条目 ID。请在本机终端运行 mk login --bitwarden ITEM_ID。")
+            return 2
+    if vault_item:
+        from moodle_bitwarden import BitwardenError, login_fields
+
+        url = args.url or cur_url
+        try:
+            user, password = login_fields(vault_item, url)
+        except BitwardenError as exc:
+            bad(str(exc))
+            return 2
+        import onboarding
+        result = onboarding.quick_setup(username=user, password=password, url=url,
+                                        as_json=args.json, bitwarden_item=vault_item)
+        if result == 0 and ps.scheduler_status()[0] == "ok":
+            print("现有系统任务需要新的凭据环境。运行 mk schedule off 后，按外部任务指引重新验证。",
+                  file=sys.stderr)
+        return result
+    if not sys.stdin.isatty():
+        bad("请在自己的本机终端运行 mk login 并输入 Moodle 密码。")
+        return 2
+    user = getattr(args, "user", None)
+    if not user:
+        try:
+            entered = input("Moodle 学号 / 用户名%s: " % (" [%s]" % cur_user if cur_user else "")).strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\n已取消。")
+            return 130
+        user = entered or cur_user
+    if not user:
+        bad("缺少学号 / 用户名")
+        return 2
+    try:
+        password = getpass.getpass("Moodle 密码（输入时不显示）: ")
+    except (EOFError, KeyboardInterrupt):
+        print("\n已取消。")
+        return 130
+    if not password:
+        bad("密码不能为空")
+        return 2
+    url = getattr(args, "url", None) or cur_url or None
+    if not url:
+        url = input("Moodle 网址（如 https://l.xmu.edu.my）: ").strip()
+    if use_keychain:
+        from moodle_keychain import BASE_URL, authenticated_cookies, store_credentials
+
+        if url.rstrip("/") != BASE_URL:
+            bad("当前钥匙串条目只用于 XMUM Moodle。")
+            return 2
+        try:
+            if not authenticated_cookies(user, password):
+                raise ValueError("Moodle session cookie unavailable")
+            store_credentials(user, password)
+        except Exception as error:
+            bad(f"Moodle 登录或钥匙串更新失败（{type(error).__name__}）。")
+            return 2
+        ok("Moodle 钥匙串已更新，Playwright 登录已验证。")
+        return 0
+    import onboarding
+    return onboarding.quick_setup(username=user, password=password, url=url,
+                                  root=None, as_json=bool(getattr(args, "json", False)))
+
+
+def cmd_review(args):
+    """列出「关键词没命中、没人判过」的条目（没有 Agent 时也能看）。"""
+    p = cs.out_dir() / "unclassified_moodle.json"
+    if not p.exists():
+        print("没有待判断的条目（还没跑过扫描，或关键词全都命中了）")
+        return 0
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as exc:
+        bad("读不出来：%s" % exc)
+        return 2
+    if not data:
+        print("没有待判断的条目。")
+        return 0
+    print("待判断 %d 条（来自最近一次真跑）：" % len(data))
+    for i, it in enumerate(data, 1):
+        text = (it or {}).get("text") if isinstance(it, dict) else str(it)
+        print("  %d. [%s] %s" % (i, (it or {}).get("type", "条目") if isinstance(it, dict) else "条目",
+                                 text))
+    print("\n（有用的自己记下；要让它归类，可以给对应类别补关键词：mk buckets）")
+    return 0
+
+
+def cmd_completion(args):
+    """看完成度快照，或撤销「本工具上一轮勾的 Done」（仅限 last_run 记下的那些）。"""
+    action = getattr(args, "action", None) or "report"
+    if action == "report":
+        p = cs.state_dir() / "completion_snapshots.jsonl"
+        if p.exists():
+            lines = [ln for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            print("最近完成度快照（最多 10 条）：")
+            for ln in lines[-10:]:
+                try:
+                    d = json.loads(ln)
+                except Exception:
+                    continue
+                print("  %s ｜ %s %s/%s → %s/%s ｜ 已勾 %s ｜ 跳过 %s" % (
+                    d.get("at", ""), d.get("course", ""), d.get("before_done", 0),
+                    d.get("tracked", 0), d.get("after_done", 0), d.get("tracked", 0),
+                    d.get("marked", 0), d.get("skipped", 0)))
+        else:
+            print("还没有完成度快照（还没真跑过，或 completion.mark_done 关了）")
+        lr = _last_run() or {}
+        print("上一轮本工具勾了 %d 条 Done。撤销：mk completion undo" % len(lr.get("completion_marked") or []))
+        return 0
+    if action != "undo":
+        bad("用法：mk completion report ｜ mk completion undo [--yes]")
+        return 2
+
+    lr = _last_run() or {}
+    items = lr.get("completion_marked") or []
+    if not items:
+        print("上一轮没有本工具勾的 Done（无需撤销）")
+        return 0
+    print("上一轮本工具勾了 %d 条 Done：" % len(items))
+    for it in items:
+        print("  • %s ｜ %s（cmid %s）" % (it.get("course", ""), it.get("name", ""), it.get("cmid")))
+    if not getattr(args, "yes", False):
+        print("\n这是预览。确认要撤销上面这些（只撤销本工具勾的、且只这一次）：加 --yes")
+        return 0
+    import moodle_client as mc
+    try:
+        client = mc.MoodleClient()
+    except SystemExit as e:
+        bad(str(e))
+        return 2
+    if not client.login():
+        bad("登录失败，未撤销")
+        return 2
+    done, failed = [], []
+    for it in items:
+        okc, detail = client.set_activity_completion(it.get("cmid"), completed=False, allow_undo=True)
+        (done if okc else failed).append((it, detail))
+        time.sleep(0.5)
+    # 回读核对：还是完成 → 报出来，别假装撤销成功
+    still_done = []
+    by_course = {}
+    for it in items:
+        by_course.setdefault(it.get("course_id"), []).append(it)
+    for cid, its in by_course.items():
+        try:
+            states, _ = client.get_course_completion(cid)
+        except Exception:
+            states = {}
+        for it in its:
+            if states.get(str(it.get("cmid"))) is True or states.get(it.get("cmid")) is True:
+                still_done.append(it.get("name"))
+    if done:
+        ok("已撤销 %d 条 Done" % len(done))
+    if failed:
+        bad("有 %d 条没能撤销：%s" % (len(failed), "；".join(
+            "%s（%s）" % (i.get("name"), d) for i, d in failed[:3])))
+    if still_done:
+        bad("回读仍是已完成：%s" % "、".join(str(x) for x in still_done[:5]))
+    if not failed and not still_done:
+        try:
+            lr["completion_marked"] = []
+            lr["completion_undone"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+            (cs.out_dir() / "last_run.json").write_text(
+                json.dumps(lr, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+        return 0
+    return 1
 
 
 def cmd_rebind(args):
@@ -1906,9 +2180,21 @@ def build_parser():
     for name in ("quick-setup", "quick"):
         sp = add(name, cmd_quick_setup, "极速全自动配置")
         sp.add_argument("--user", "-u", help="学号 / 用户名")
-        sp.add_argument("--password", "--pass", "-p", help="登录密码")
+        sp.add_argument("--password", "--pass", "-p", help="登录密码（会留在 shell 历史里；优先用 mk login 或 --password-stdin）")
+        sp.add_argument("--password-stdin", dest="password_stdin", action="store_true",
+                        help="从标准输入读密码（不进 shell 历史 / 进程列表）")
         sp.add_argument("--url", help="Moodle 网站（默认厦门大学马来西亚分校）")
         sp.add_argument("--root", help="课件存放主目录（默认 ~/Moodle）")
+
+    sp = add("login", cmd_login, "登录（密码在终端里自己输入，不进聊天 / 命令行）")
+    sp.add_argument("--user", "-u", help="学号 / 用户名")
+    sp.add_argument("--url", help="Moodle 网站")
+    sp.add_argument("--bitwarden", metavar="ITEM_ID", help="从本机已解锁的 Bitwarden CLI 读取登录条目")
+
+    add("review", cmd_review, "看「关键词没命中、待判断」的条目")
+    sp = add("completion", cmd_completion, "看完成度快照 / 撤销上一轮勾的 Done")
+    sp.add_argument("action", nargs="?", default="report", choices=["report", "undo"])
+    sp.add_argument("--yes", action="store_true", help="确认撤销（不加只预览）")
 
     sp = add("rebind", cmd_rebind, "重新绑定或迁移 Moodle 课件主目录")
     sp.add_argument("path", nargs="?", help="新的 Moodle 文件夹路径（不填则自动寻找）")
@@ -1917,6 +2203,8 @@ def build_parser():
     sp.add_argument("--quick", action="store_true", help="极速模式")
     sp.add_argument("--user", "-u", help="学号 / 用户名")
     sp.add_argument("--password", "--pass", "-p", help="登录密码")
+    sp.add_argument("--password-stdin", dest="password_stdin", action="store_true",
+                    help="从标准输入读密码")
     sp.add_argument("--url", help="Moodle 网站")
     sp.add_argument("--root", help="课件存放主目录")
     sp.add_argument("--advanced", action="store_true")
@@ -1949,7 +2237,11 @@ def build_parser():
                             help="按模板重命名现有课程文件夹（先备份配置）")
 
     add("test", cmd_test, "试跑一次")
-    add("fresh", cmd_fresh, "立刻完整重扫一次（真跑，不占定时名额）")
+    sp = add("fresh", cmd_fresh, "立刻完整重扫一次（真跑，不占定时名额）")
+    sp.add_argument("--report-only", action="store_true",
+                    help="输出本轮通知 JSON，由呼叫方投递")
+    sp.add_argument("--backfill", action="store_true",
+                    help="新接上的课把历史文件也全下载下来（默认首轮只建基线）")
 
     sp = add("buckets", cmd_buckets, "看/改类别桶的判定规则（初始化时定稿）")
     sp.add_argument("value", nargs="?", help="桶名")
@@ -1960,6 +2252,8 @@ def build_parser():
     sp = add("organize", cmd_organize, "旧文件归位：把平铺的文件搬进类别桶")
     sp.add_argument("--apply", action="store_true", help="真的搬（还要加 --yes）")
     sp.add_argument("--yes", action="store_true", help="确认动手")
+    sp.add_argument("--adopt-orphans", dest="adopt_orphans", action="store_true",
+                    help="连「Other 里判得出类别、但没有归属记录」的老文件也一起搬（默认不动）")
     sp.add_argument("--undo", nargs="?", const="", default=None, help="按清单原路搬回")
 
     add("doctor", cmd_doctor, "体检")
@@ -1987,6 +2281,7 @@ def build_parser():
     sp.add_argument("--only", nargs="*", help="只装这几家（名字见 mk harnesses）")
     sp.add_argument("--python", default="", help="用你指定的解释器（3.11+）")
     sp.add_argument("--no-env", action="store_true", help="不建专属环境，就用当前这个解释器")
+    sp.add_argument("--cli-only", action="store_true", help="只安装应用与命令，不复制助手技能")
 
     add("update", cmd_update, "从远端拉取最新代码并同步")
 
@@ -2002,13 +2297,19 @@ def build_parser():
 
 def _setup(args):
     import onboarding
+    if cs.get_path(cs.load_config(), "moodle.auth") == "bitwarden" and not args.list:
+        bad("当前登录由 Bitwarden 提供。用 mk login 验证登录，其他选项可用 mk set 修改。")
+        return 2
     try:
         cs.ensure_buckets(cs.load_config())     # 引导式配置同样在初始化时定稿桶规则
     except Exception:
         pass
     if getattr(args, "quick", False) or getattr(args, "user", None):
+        pwd = getattr(args, "password", None)
+        if getattr(args, "password_stdin", False):
+            pwd = (sys.stdin.readline() or "").strip()
         return onboarding.quick_setup(username=getattr(args, "user", None),
-                                      password=getattr(args, "password", None),
+                                      password=pwd,
                                       url=getattr(args, "url", None),
                                       root=getattr(args, "root", None),
                                       as_json=getattr(args, "json", False))

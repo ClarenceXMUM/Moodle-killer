@@ -10,7 +10,8 @@
 Windows 用 `install.ps1`（右键 → 用 PowerShell 运行）。
 
 ```bash
-mk install                # 已经装过了，拉最新代码重新同步一遍
+mk install                # 用当前安装源重新同步
+mk update                 # 保留 Git 克隆时可更新并同步
 mk harnesses              # 看装到哪了、没读到怎么办
 ```
 
@@ -30,7 +31,7 @@ mk harnesses              # 看装到哪了、没读到怎么办
 | `~/.claude/skills` | Claude Code |
 | `~/.hermes/skills` | Hermes Agent |
 
-同一技能装到多处会打架：Gemini 发现同名技能在两个位置会当场报 `Skill conflict detected: ...`，Codex 也可能读成两份。`mk install` 会自动清掉旧位置的重复副本，不用手动管。
+助手报告同名技能冲突时，先用 `mk harnesses` 确认副本位置。用完整的命令行安装也可以直接复制通用提示词。
 
 > **其他助手？** 不用我们操心。没读到就跟你的 Agent 说一句「把 moodle-killer 这个文件夹装成技能」，它自己知道该放哪。
 
@@ -59,7 +60,7 @@ codex debug prompt-input | grep moodle-killer    # Codex（Gemini 要真终端�
 
 技能包就是一个目录，复制过去就行——**跟你的 Agent 说一句**：
 
-> 「把 `~/Projects/Moodle-killer/moodle-killer` 这个文件夹装成技能」
+> 「把我刚克隆的仓库里的 `moodle-killer` 文件夹装成技能」
 
 它自己知道该放哪、要不要重启。这条路比查各家文档可靠，也正是我们不再逐个适配的原因。
 
@@ -69,7 +70,8 @@ codex debug prompt-input | grep moodle-killer    # Codex（Gemini 要真终端�
 
 ```bash
 mk                 # 先看状态（会提示还没配置）
-mk setup           # 配好
+mk login           # 用户在自己的终端登录
+mk test            # 试跑
 mk doctor          # 体检
 ```
 
@@ -79,32 +81,9 @@ mk doctor          # 体检
 
 ---
 
-## 远程控制对话端免配推送（Agent 定时任务 Prompt）
+## 外部定时任务
 
-如果你平时通过 **Telegram / WhatsApp / Discord / 网页端** 与你的 Agent（Hermes、OpenClaw、Claude Code、豆包 等）保持远程对话，你**完全不需要**配置外部复杂 Webhook 或 Bot Token。
-
-直接在你的 Agent 框架里建立一个定时任务（例如 Hermes 的 cron、各平台的 `/schedule`），填入以下 Prompt：
-
-```text
-你是我的 Moodle 学业助理。请按以下流程检查并汇报我今日的最新学业动态：
-
-1. 检查动态：
-   执行命令：python3 -c "import sys, os; sys.path.insert(0, os.path.expanduser('~/.agents/skills/moodle-killer/scripts')); import moodle_prep; moodle_prep.main([])"
-   （注意：终端里的 `mk` 只是看状态，`mk fresh` 才是完整跑一次扫描——但定时任务里要的是拿输出投递，所以照上面这条调脚本）
-
-2. 处理输出与兜底：
-   - 提取命令输出的信号列表以及 ~/.moodle-killer/out/signals.txt。
-   - 若 ~/.moodle-killer/out/unclassified_moodle.json 有未命中项，参考 ~/.moodle-killer/user_requirements.md 快速裁决：仅保留“明天早上看到仍有行动价值”的学业事项。
-
-3. 输出要求（直接在当前对话端回复我）：
-   - 若有新作业、新文件、新成绩或到期倒计时：直接输出整理好的高密度信号（每行严格遵守 [分类] 课程: 内容 格式，≤5 行，零寒暄、零多余客套话）。
-   - 若输出为 [SILENT] 或无新内容且非 heartbeat 模式：严格保持静默，不要发送任何消息。
-   - 若扫描出现错误（❌）：必须原样透出错误详情，提醒我检查网络或重新登录。
-```
-
-> 以本文为准直接复制上面的代码块（早先有一个输出本文件的命令，已删除：那只是本文的副本，容易过期）。
-
----
+使用 [通用 Agent 提示词](AGENT-PROMPTS.md)。平台需要能在保存课程数据的电脑上执行命令，并能把结果送到用户选择的目的地。只使用提示词时可通过 `./install.sh --cli-only` 或 `install.ps1 -CliOnly` 安装命令。
 
 ## 卸载
 

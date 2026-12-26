@@ -282,13 +282,13 @@ def desktop_dir() -> Path:
     return Path(h) / "Desktop"
 
 
-def desktop_shortcut(prefer_gui: bool = True, py: str = ""):
+def desktop_shortcut(prefer_gui: bool = True, py: str = "", script_py=None):
     """在桌面放一个「双击就打开界面」的入口。失败不阻断安装，只回一句说明。
 
     为什么值得做：对不熟命令行的同学，「桌面上有个图标」比「开终端敲一句」友好得多。
     `py` 传安装时那个专属环境的解释器；不传就退回当前这个（别让桌面入口指着旧解释器）。
     """
-    target_widget = _mk_py()
+    target_widget = Path(script_py or _mk_py())
     py = str(py or python_exe())
     if is_windows():
         # 有 pythonw 就用它：双击不弹黑框

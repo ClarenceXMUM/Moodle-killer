@@ -1,24 +1,27 @@
 ---
 name: moodle-killer
-description: Use when 配置/使用/排障学业通知（Moodle 推送、Teams 文件经 OneDrive 同步到 Knowledge）. 引导式配置 + 一句话改配置 + 5 种推送风格 + 每步校验.
+description: Use when 配置/使用/排障学业通知（Moodle 推送、Teams 文件经 OneDrive 同步进你的课程目录）. 引导式配置 + 一句话改配置 + 5 种推送风格 + 每步校验.
 ---
 
 # Moodle-killer
 
-把「盯 Moodle 课程动态」这件事交给机器：定时抓 → 关键词打桶（零 LLM）→ 拿不准的交给 Agent 判断 → 每步校验 → 推一条 ≤5 行的高密度摘要。
+扫描 Moodle 和已同步到本地的 Teams 文件。脚本负责同步、校验和生成通知，Agent 可以协助配置、排障和投递。
 
 **脚本先扛，Agent 兜底。** 能用规则判断的绝不花 token；每一步都验证，宁可报错也不推赌运气的结果。
 
 ---
 
-## 一、装完就能用：四条命令
+## 一、常用命令
 
 ```bash
 mk                  # 现在什么情况（配置/课程/最近一次运行/下次推送）
+mk login            # 登录（密码在终端里自己输入，不进聊天 / 命令行）
 mk gui              # 启动纯白极简桌面工具栏（图形化一键操作）
-mk quick-setup      # 极速全自动配置（只给账号密码，自动探查建 Moodle 目录）
+mk fresh --report-only  # 真跑并生成 JSON，交给当前执行方投递
+mk review           # 看「关键词没命中、待判断」的条目（没 Agent 也能看）
+mk completion undo  # 撤销本工具上一轮勾的 Done（默认预览，--yes 才动）
 mk rebind [新路径]   # Moodle 文件夹移动后快速一键重新绑定
-mk fresh            # 立刻完整重扫一次（真下载、真推进状态），不占定时名额
+mk fresh [--backfill]  # 立刻完整重扫一次（真下载、真推进状态），不占定时名额；新接课默认首轮只建基线
 mk test             # 试跑一次（不推送、不改状态），当场看到结果
 mk setup            # 完整分步引导式配置（随时可停）
 mk new              # 新学期切换：摘上学期的课、接本学期的课（默认只预览）
@@ -40,13 +43,14 @@ mk buckets --demo           # 拿典型文件名演示当前规则会判成哪�
 mk buckets --course MAT211 "Lecture Notes" "group,permutation"   # 只给某门课加词
 mk organize                 # 旧文件归位：看「哪个文件搬进哪个桶」（只预览，不动文件）
 mk organize --apply --yes   # 真的搬（先写清单，可 --undo 原路搬回）
+mk organize --adopt-orphans --apply --yes  # 连「Other 里放错、又没有归属记录」的老文件一起搬
 mk add 数学分析             # 手动加课（本学期新课通常会自动接上，见下）
 mk find 概率                # 忘了文件夹在哪，让它帮你找
 mk doctor                   # 出问题先跑这个
 mk channel test             # 实际发送一条测试消息，检查当前通道
 ```
 
-Teams 团队文件可先由 OneDrive 客户端同步到本地，再由本技能增量复制进 Knowledge，并接入同一套新文件提醒。**首次配置 Teams 来源时，Agent 必须先按 `references/TEAMS-SYNC.md` 的「给用户的首次设置指引」指导用户添加 OneDrive 快捷方式；等用户完成、Agent 验证本地文件可读后，才配置来源和试跑。**用户已完成并可验证时直接继续。
+Teams 团队文件可先由 OneDrive 客户端同步到本地，再由本技能增量复制进你的课程目录，并接入同一套新文件提醒。**首次配置 Teams 来源时，Agent 必须先按 `references/TEAMS-SYNC.md` 的「给用户的首次设置指引」指导用户添加 OneDrive 快捷方式；等用户完成、Agent 验证本地文件可读后，才配置来源和试跑。**用户已完成并可验证时直接继续。
 
 `mk` 是唯一入口。**记不住命令没关系**，在聊天里直接说也行：
 
@@ -54,42 +58,13 @@ Teams 团队文件可先由 OneDrive 客户端同步到本地，再由本技能�
 
 ---
 
-## 二、在 Agent 聊天界面里配置（两轮对话，极速搞定）
+## 二、安装、配置与发送
 
-当用户说「配置 moodle」、「引导我配置 Moodle」或者执行完一键安装命令后，**严禁向用户逐项展开复杂的 8 块提问**。严格按照极简两轮对话执行：
+通用流程见 [Agent 提示词](references/AGENT-PROMPTS.md)。先用 `mk status` 确定命令和数据目录是否可访问。用户在自己的可信终端完成 `mk login` 或 [Bitwarden 登录](references/BITWARDEN.md)。由用户直接操作凭据，Agent 只接收检查结果。
 
-### 第 1 步：只要学号和密码
-向用户回复：
-> 🎒 **Moodle-killer 安装成功！**  
-> 请告诉我你的 **Moodle 学号与登录密码**（凭据仅加密保存在你本地电脑；如果是厦门大学马来西亚分校直接发学号密码即可，其他大学请附带学校 Moodle 网址）：
+登录后用 `mk test --json` 确认课程可读。课程为空时让用户用 `mk add` 选择。确认收到通道测试之后，再启用一种调度方式。系统定时用 `mk schedule auto`。外部 Agent 任务执行 `mk fresh --report-only` 并投递当前结果的 `notification`。
 
-### 第 2 步：调用极速自动初始化
-拿到学号密码后，直接运行命令完成全部探查与初始化：
-```bash
-mk quick-setup -u "<学号>" -p "<密码>" --json
-```
-*(如果用户提供了非 XMUM 网址，附加 `--url "<网址>"`)*
-
-后台会自动完成：验证登录 ➔ 抓取本学期在读课程 ➔ 自动在主目录创建 `Moodle/` 课件文件夹及各科子目录 ➔ 开启每天 08:30 默认定时提醒。
-
-### 第 3 步：给用户回复清晰的完成卡片
-命令执行成功后，直接向用户展示标准汇报：
-```text
-🎉 Moodle-killer 配置完成！
-
-📘 已接管这学期的 4 门课程：
-  • [MAT211] Abstract Algebra I
-  • [MAT203] Statistics
-  • [MAT301] Partial Differential Equations
-  • [MPU3322] Integrity & Anti-Corruption
-
-📁 课件同步文件夹：~/Moodle/（已为你按课程分好专属子文件夹）
-⏰ 自动检查时间：每天早上 08:30
-
-💡 提示：平时无需任何手动操作。
-• 如果你移动了 Moodle 文件夹，随时对我说「我把课件文件夹移到了 XXX」；
-• 如果想改提醒时间或增删课程，随时告诉我即可。
-```
+验收时分别汇报登录、课程、试跑、排期和实际测试消息的结果。
 
 ---
 
@@ -152,7 +127,7 @@ mk quick-setup -u "<学号>" -p "<密码>" --json
 
 **关键副作用提醒**：真跑会推进状态（把新文件记成「已看过」）。所以**手动真跑之后，必须把这一次的信号推给用户**，否则第二天定时只剩「无新内容」，用户会以为漏了。试跑没有这个问题。
 
-**7. 下载成功就把那条活动勾成 Done（保持课程进度）。** 默认开着（`completion.mark_done`），只在**真跑**时执行：
+**7. 自动勾 Done 可按需启用。** 全新安装默认关闭。运行 `mk set completion.mark_done true` 启用后，只在**真跑**时执行：
 
 - 只勾**真的下载成功**的那几条活动，且必须出现在课程页的活动列表里；**只勾 resource / folder** 两类
 - **永不取消**：代码层面禁止 `completed=false`（`set_activity_completion` 直接抛错）
@@ -233,10 +208,19 @@ mk quick-setup -u "<学号>" -p "<密码>" --json
 - **初始化时定稿**（用户明确要求「No Agent 自动执行」）：`mk buckets` 会拿**你已下载的真实文件**演示当前规则把它们判到哪个桶 → 有判错的就 `mk buckets "Exercise" "exercise,习题,作业,答案"` 补关键词 → 定稿后每次扫描**纯脚本跑**。
 - **Teams 侧不走这套**：那边原样复用 OneDrive 已有目录结构（`teams_sync` 本来就在按源相对路径复制），两边规矩不同是对的 —— 用户就是这么要求的。
 - **旧文件归位 `mk organize`**：按同一套规则把平铺的老文件搬进桶。默认**只预览**（一个字节不动）；`--apply --yes` 才搬：先写清单（源/目标/sha256）→ 同卷原子移动 → 搬后逐条核哈希 → `--undo <清单>` 原路搬回；目标已存在一律跳过，**绝不覆盖**；认不出来的文件跳过并列出来，**不猜**。
+- **`--adopt-orphans`（2026-10-20 补）**：老文件被丢进兜底桶 `Other`、又没有归属记录时，默认**永远不动**（「认不出是谁放的 → 不猜」）。这类文件现在规则其实判得出该去哪个桶，加这个开关才搬，且**只救兜底桶**——用户自建目录（`笔记/`、`R/`）和别的桶里的手工摆放仍然一律不动。
 - **八个桶**：`General`（课程信息/大纲这类「门面文件」）/ `Textbook` / `Lecture Slides` / `Exercise` / `Project` / `Lecture Notes` / `Presentation` + 兜底 `Other`（2026-10-13 新增 General，真机实测 Other 从 15 个降到 7 个）。
-- **按课程配词**：有些词只对某门课有意义（`MAT211` 的 `group`/`permutation`、`MPU3322` 的 `macc`），
-  放进全局表会误伤别的课 → `mk buckets --course MAT211 "Lecture Notes" "group,permutation"`。
+- **按课程配词 / 按课程建桶**：有些词只对某门课有意义（`MPU3322` 的 `macc`），
+  放进全局表会误伤别的课 → `mk buckets --course MPU3322 "General" "macc"`。
+  `bucket_rules_by_course` 里的桶名**可以是全局已有的桶**（把词并进去，全局词不丢），
+  也可以是**全局表里没有的新桶**（自动排在兜底桶之前）。
+  ⚠️ 桶的语义先对齐，别急着建新桶：**讲义 = `Lecture Slides`，笔记 = `Lecture Notes`**（用户 2026-10-20 定）。
+  真例：MAT211 的讲义是按知识点命名的（`Permutation Groups` / `Subgroups and Normal Subgroups`），
+  全局词认不出 → 给已有的课件桶补这门课的词：
+  `mk buckets --course MAT211 "Lecture Slides" "group,permutation,subgroup,homomorphism,…"`。
   键写课程代号（也认课名 / `courses.json` 的键），**精确匹配**，不做模糊猜测。
+  ⚠️ 桶是**先命中先赢**：某课原来把词配给了靠前的桶（如把 `group` 配给 `Lecture Notes`），
+  要把它们改判给课件桶，得先把该课原来的词撤掉（`mk buckets --course MAT211 "Lecture Notes" ""`），否则新词永远轮不到。
 - ⚠️ 别往任何桶里加 `general` / `outline` / `guideline` 这种泛词：实测会误伤 `Generalized Functions.pdf`、
   抢走 `Project Guidelines.pdf`（独立评审点名过这两条）。
 - **人工摆过的位置永不自动搬回**（2026-10-13 用户要求）：每个文件记一份「是谁放下的」证据
@@ -249,7 +233,7 @@ mk quick-setup -u "<学号>" -p "<密码>" --json
   | 记录位置不在，树里唯一找到 | 任意 | **不动**，报「记录位置已不在，实际在 X」 |
   | 树里多份同名 | 任意 | **不动**，报「不猜」 |
   | 平铺在课程根目录 | **无记录** | **搬进该去的桶**（这就是「整理别人手工下的老文件」） |
-  | 在桶/自建目录里但没记录 | 无记录 | **不动**（认不出是谁放的 → 不猜） |
+  | 在桶/自建目录里但没记录 | 无记录 | **不动**（认不出是谁放的 → 不猜）；例外：落在**兜底桶**里且判得出别的桶 → 加了 `--adopt-orphans` 才搬 |
   | 记录位置在但 sha 变了 | 有记录 | **不动**；并记成 `owner=user`（此后不自动动它） |
 
 - 升级上来的老文件没有记录 → 一类是 `mk organize` 会拿以前的归位清单**逐条核对 sha** 登记（幂等）；
@@ -264,7 +248,7 @@ mk quick-setup -u "<学号>" -p "<密码>" --json
 
 **15. 已经有文件的文件夹也能直接用（拿给别人测试的两种场景）。**
 
-- **空文件夹**：不用特殊操作，第一次真跑时所有资源都是「新」→ 全量下载 + 按桶分类（`mk quick-setup` 之后 `mk fresh`）。
+- **空文件夹**：新接课程首轮默认建立基线。需要旧课件时可在首轮运行 `mk fresh --backfill`，文件会按配置归类。
 - **已经有文件的文件夹**（别人手工从 Moodle 下载的）：下载前先按**等价名字**在课程目录树里找——
   同后缀 + 词干归一 + 去掉课程代号前缀（所以人工的 `Course Information.pdf` 与工具的
   `MAT301-Course-Information.pdf` 能互相认出来）；找到且大小也一致 → **不重复下载**，
@@ -331,7 +315,7 @@ moodle-killer/                  ← 技能包（只读，升级覆盖不会动�
 
 ## 七、安全与边界
 
-- 密码只写进 `~/.moodle-killer/config.yaml`（600 权限），**不进 git、不上传**
+- Bitwarden 模式只保存条目引用。终端直接输入的密码明文保存在本地配置，POSIX 系统使用 600 权限。凭据由用户在可信环境操作。
 - 脚本只用 Python 标准库 + `requests`/`PyYAML`，零 LLM 调用
 - 下载只在用户指定的目录内，不碰别处
 - 定时器装了以后，同一时间**只能有一个调度源**（别同时挂 Hermes cron 和 launchd，会双推）

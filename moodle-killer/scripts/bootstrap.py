@@ -44,6 +44,8 @@ VERIFIED = ((3, 13), (3, 12), (3, 11))
 PREFERRED_INSTALL = "3.12"
 ENV_NAME = "venv"
 INTENT_NAME = "bootstrap_intent.json"
+# 装依赖直连 PyPI 失败时的兜底源（国内网络直连 PyPI 常超时；这个源是清华官方镜像）。
+PIP_MIRROR = "https://pypi.tuna.tsinghua.edu.cn/simple"
 
 
 # ── 版本判定 ───────────────────────────────────────────────────────────────
@@ -146,15 +148,25 @@ def make_env(base_python):
     py = env_python()
     if not py:
         return None, "建好了但找不到环境里的解释器"
-    req = cs.REPO_ROOT / "requirements.txt"
+    req = cs.SKILL_DIR / "requirements.txt"
+    if not req.exists():
+        req = cs.REPO_ROOT / "requirements.txt"
     if req.exists():
-        try:
-            r = subprocess.run([str(py), "-m", "pip", "install", "--disable-pip-version-check",
-                                "-q", "-r", str(req)], capture_output=True, text=True, timeout=600)
-        except Exception as e:
-            return None, "装依赖失败：%s" % e
-        if r.returncode != 0:
-            return None, "装依赖失败：%s" % (r.stderr or "").strip()[:200]
+        base = [str(py), "-m", "pip", "install", "--disable-pip-version-check",
+                "-q", "-r", str(req)]
+        err = ""
+        # 先直连，失败再换国内镜像重来一次（海外/国内都别因为一层网络就装不上）
+        for extra in ([], ["-i", PIP_MIRROR]):
+            try:
+                r = subprocess.run(base + extra, capture_output=True, text=True, timeout=600)
+            except Exception as e:
+                return None, "装依赖失败：%s" % e
+            if r.returncode == 0:
+                err = ""
+                break
+            err = (r.stderr or "").strip()[:200]
+        if err:
+            return None, "装依赖失败：%s" % err
     ok, ver, why = probe(py)
     if not ok:
         return None, "环境自检没过：%s" % why
@@ -279,10 +291,11 @@ def backup_everything(targets, skill_dir):
     try:
         # ① 技能副本
         for d in targets:
+            dst = None
             if os.path.isdir(d):
-                dst = root / "skills" / _slug(d)
+                dst = root / "skills" / _slug(str(d))
                 shutil.copytree(d, dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-                items.append({"kind": "skill", "path": d, "backup": str(dst)})
+            items.append({"kind": "skill", "path": str(d), "backup": str(dst) if dst else None})
         # ② 快捷入口（mk / mkgui，可能有也可能没有）
         shims = root / "shims"
         shims.mkdir(parents=True, exist_ok=True)
@@ -351,15 +364,17 @@ def rollback(root, items):
                     shutil.copy2(b, str(src))
                     lines.append("✅ 快捷入口已恢复：%s" % src.name)
             elif kind == "skill":
+                if os.path.isdir(target):
+                    shutil.rmtree(target)
                 if b and os.path.isdir(b):
-                    if os.path.isdir(target):
-                        shutil.rmtree(target)
                     shutil.copytree(b, target)
-                    lines.append("✅ 技能副本已恢复：%s" % target)
+                lines.append("✅ 安装目录已恢复：%s" % target)
             elif kind == "install_json":
                 if b and os.path.exists(b):
                     shutil.copy2(b, str(target))
                     lines.append("✅ 安装记录已恢复")
+                elif b is None:
+                    Path(target).unlink(missing_ok=True)
         except Exception as e:
             ok_all = False
             lines.append("❌ %s 恢复失败：%s" % (kind, e))
@@ -480,7 +495,7 @@ def bootstrap(explicit=None, targets=None, skill_dir=None, dry_run=False, quiet=
     if not ok:
         return False, lines + ["❌ 有未完成的上一次切换且没能自动回滚，已停止。"]
 
-    r = resolve(explicit=explicit, dry_run=dry_run)
+    r = resolve(explicit=explicit, need_gui=False, dry_run=dry_run)
     lines += r["steps"]
     for l in r["steps"]:
         say("  " + l)
@@ -491,16 +506,19 @@ def bootstrap(explicit=None, targets=None, skill_dir=None, dry_run=False, quiet=
         lines.append("（试跑结束，什么都没改）")
         return True, lines
 
-    # 先把技能副本铺好（失败时下面还没开始备份，天然安全）
     import harness_install as hi
     if targets is None:
         targets = hi._target_dirs()
-    inst_ok = hi.install(quiet=quiet)
-    if not inst_ok:
-        return False, lines + ["❌ 技能副本没铺成功，已停止（快捷入口与定时任务都没动）"]
+    src_dir = Path(skill_dir or cs.SKILL_DIR).resolve()
+    app = cs.app_dir().resolve()
+    target_script = app / "scripts" / "mk.py"
+    req = src_dir / "requirements.txt"
+    if not req.exists():
+        req = src_dir.parent / "requirements.txt"
+    install_dirs = list(dict.fromkeys([app, *(Path(d).resolve() for d in targets)]))
 
     # 备份 → 校验 → 写意图 → 才开改
-    root, items, msg = backup_everything(targets, skill_dir or str(cs.SKILL_DIR))
+    root, items, msg = backup_everything(install_dirs, str(src_dir))
     if not root:
         return False, lines + ["❌ %s（什么都没改）" % msg]
     good, msg = verify_backup(root, items)
@@ -514,19 +532,26 @@ def bootstrap(explicit=None, targets=None, skill_dir=None, dry_run=False, quiet=
         "backup": str(root), "items": items, "target_python": r["env"],
     })
 
-    # ① 技能副本（上面已铺好）② 快捷入口 ③ 定时任务
-    done = []
     try:
-        shims = ps.write_shims(r["env"])
-        done.append(("shims", shims))
+        for directory in install_dirs:
+            missing = hi._copy_bundle(directory, src_dir)
+            if missing:
+                raise OSError("%s 缺少 %s" % (directory, "、".join(missing)))
+        if req.is_file() and req != app / "requirements.txt":
+            shutil.copy2(req, app / "requirements.txt")
+        shims = ps.write_shims(r["env"], script_py=str(target_script))
         for name, path in shims:
             lines.append("快捷入口：%s → %s" % (name, path))
-        extra = ps.desktop_shortcut(prefer_gui=True, py=r["env"])
-        if extra:
-            lines.append(extra)
         task_ok, task_msg = _refresh_scheduler(r["env"])
         lines.append(task_msg)
-        done.append(("scheduler", task_ok))
+        if not task_ok:
+            raise OSError(task_msg)
+        source = hi.load_install_json().get("skill_dir") if src_dir == app else src_dir
+        harnesses = [name for name in hi.ALL_AGENTS if any(
+            Path(d).resolve() in install_dirs[1:] for d in hi._target_dirs(names=[name]))]
+        hi._write_install_json(install_dirs[1:], src_dir=str(source or src_dir),
+                               extra={"app": str(app), "interpreter": r["env"],
+                                      "python": r["python"], "harnesses": harnesses})
     except Exception as e:
         lines.append("❌ 切换中途失败：%s —— 正在回滚" % e)
         rok, more = rollback(root, items)
@@ -539,8 +564,13 @@ def bootstrap(explicit=None, targets=None, skill_dir=None, dry_run=False, quiet=
         return False, lines
 
     intent_path().unlink(missing_ok=True)
-    hi._write_install_json(targets, src_dir=str(cs.SKILL_DIR),
-                           extra={"interpreter": r["env"], "python": r["python"]})
+    if not ps.in_sandbox():
+        _, path_msg = ps.ensure_on_path()
+        if path_msg:
+            lines.append(path_msg)
+        extra = ps.desktop_shortcut(prefer_gui=True, py=r["env"], script_py=target_script)
+        if extra:
+            lines.append(extra)
     _prune_old_backups()
     lines.append("✅ 切换完成，安装记录已更新")
     return True, lines
@@ -563,12 +593,9 @@ def _prune_old_backups(keep=3):
 
 
 def _refresh_scheduler(env_python_path):
-    """把定时任务换成用新解释器跑。**绝不新增第二个调度源。**
-
-    为什么这么小心：两个调度源同时跑会互相抢 —— 先跑的那个把新文件记成「已看过」，
-    后跑的就只剩「无新内容」。2026-09 真的这么翻过一次车（详见项目交接文档）。
-    所以：宿主平台已经有定时任务 → 一个字都不动；只有在**一个调度源都没有**时才去装系统定时器。
-    """
+    """升级时改绑已有系统任务。首次安装由用户在试跑通过后选择调度方式。"""
+    if ps.in_sandbox():
+        return True, "定时任务：沙盒模式"
     try:
         import mk
         nxt = mk._hermes_cron_next_run()
@@ -579,6 +606,10 @@ def _refresh_scheduler(env_python_path):
     except Exception:
         pass
     try:
+        if ps.scheduler_status()[0] != "ok":
+            return True, "定时任务：尚未启用，试跑通过后可运行 mk schedule auto"
+        if cs.get_path(cs.load_config(), "moodle.auth") == "bitwarden":
+            return True, "定时任务：Bitwarden 需要独立的凭据环境，请检查现有系统任务。"
         import onboarding
         ok, msg = onboarding.install_schedule("auto", python=env_python_path)
         return ok, "定时任务：%s" % msg

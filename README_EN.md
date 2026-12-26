@@ -14,8 +14,6 @@
 <p align="center">
   <img src="https://img.shields.io/badge/license-MIT-blue" alt="License" />
   <img src="https://img.shields.io/badge/python-3.11%2B-blue" alt="Python" />
-  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey" alt="Platform" />
-  <img src="https://img.shields.io/badge/privacy-100%25%20Local-success" alt="Privacy" />
 </p>
 
 ---
@@ -26,39 +24,44 @@ Very simple:
 Every day before class, you have to log into Moodle, check each course individually for new slides, and manually click that "Done" checkbox just to keep the progress bar at 100%. It is beyond tedious.  
 So I built this tool to **save you from repetitive chores and give your time back to yourself**.
 
-#### Core Goals
-1. **Configure once per semester, relax for the rest**: Reduce 90% of manual logins to check Moodle.
-2. **Works with any AI assistant framework**: Claude Code, ChatGPT, Doubao desktop, Hermes, etc.
-3. **Tailored to your needs**: Organize slides into designated local folders and get deadline countdowns.
+## Install from GitHub
 
----
+You need Git and a computer that can reach your school's Moodle. The installer looks for Python 3.11+, uses uv if needed, and creates a dedicated runtime.
 
-## ⚡ 30-Second Lazy Setup: Install into your AI Assistant
+**macOS / Linux**
 
-In the AI era, you definitely have at least one AI assistant. No need to touch complex command lines—if it can run shell commands, it can set this up for you:
+```bash
+git clone https://github.com/ClarenceXMUM/Moodle-killer.git
+cd Moodle-killer
+./install.sh --cli-only
+```
 
-### Step 1: Copy and send this prompt to your AI Assistant
-> **"Please clone https://github.com/ClarenceXMUM/Moodle-killer, run the install script, and guide me through the Moodle setup."**
+**Windows PowerShell**
 
-### Step 2: Provide your Student ID & Password
-Once installed, your AI Assistant will ask for your Moodle credentials:
-- Enter your **Student ID and Password** (if your university is not XMUM, also include your Moodle URL).
-- **Everything else is automated**: Auto connection test ➔ Auto discover all enrolled courses for this semester ➔ Auto create a clean `Moodle/` folder on your computer ➔ Set up daily scheduled reminders.
+```powershell
+git clone https://github.com/ClarenceXMUM/Moodle-killer.git
+cd Moodle-killer
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -CliOnly
+```
 
-🎉 **All Done!** Your slides are automatically organized in your local `Moodle/` folder, with daily morning checks (default 08:30) for new updates and deadlines.
+Open a new terminal and run `mk status`. The application runs from `~/.moodle-killer/app/`, so you can move the checkout after installation. Keep the checkout if you want to use `mk update`, or clone again and rerun the installer. Omit the CLI-only flag to also install optional agent skills. If `mk` is missing from PATH, use the full command path printed by the installer.
 
-> **No Python installed? Not a problem.** The install script finds a suitable interpreter,
-> and if there isn't one it installs it automatically (no admin rights needed). It also creates
-> a dedicated, clean runtime environment for this tool — so whatever happens to your system
-> Python later, this keeps working.
+## Log in, preview, and choose delivery
+
+1. **Sign in from your own terminal.** Follow the [Bitwarden instructions](moodle-killer/references/BITWARDEN.md) or run `mk login --url https://moodle.example.edu` with your school's URL and enter your password at the hidden prompt. Setup automatically adds the courses Moodle identifies as in progress. If the list is empty, use `mk add` to choose courses.
+2. **Preview with `mk test`.** It checks access and courses without downloading files, sending messages, or advancing live state. Use `mk doctor` to diagnose problems. The first live run establishes a baseline. To download existing course files, use `mk fresh --backfill` for that first run. Automatic completion updates are off for new installations.
+3. **Choose one delivery route.** To use built-in delivery, run `mk channel local` and `mk channel test`. After you receive the test, use `mk schedule auto` to try the system scheduler and verify the first scheduled run. Telegram, ntfy, and webhooks are available too. Unattended Bitwarden runs require a trusted runner with an unlocked vault session. See the Bitwarden instructions above.
+4. **Use external scheduling if you prefer.** Copy the [portable prompts](moodle-killer/references/AGENT-PROMPTS.md) into Codex, Claude Code, WorkBuddy, Doubao Work, or another agent. First verify that its runner can execute `mk`, read the local course data, and deliver a test message. Then use `mk fresh --report-only` to generate the message. Chat-only agents can walk you through local steps and troubleshoot from redacted results.
+
+Moodle-killer was tuned for XMUM. Confirm other schools with an actual login and preview. Mandatory SSO, CAS, and MFA require separate compatibility checks. To add Teams files already synced to this computer with OneDrive, follow the [local-source guide](moodle-killer/references/TEAMS-SYNC.md). For failures, copy the [troubleshooting prompt](moodle-killer/references/AGENT-PROMPTS.md#2-排查故障--troubleshoot).
 
 ---
 
 ## 🚀 Three Ways to Use It — Pick Your Favourite
 
-All three work out of the box, and you can switch anytime. **If you've never used a terminal, start with #1.**
+The CLI and portable prompts work without a desktop UI. The desktop toolbar requires Tkinter on your computer.
 
-### Way 1 ⭐ Click buttons in a desktop window (recommended)
+### Way 1 · Desktop toolbar
 
 Open a terminal and type one word:
 
@@ -76,7 +79,7 @@ A clean, minimalist toolbar appears — "Sync now", "Dry run", "Change folder" a
 
 ### Way 2 🤖 Let your AI assistant do it (just talk)
 
-The install script already registers the skill with your AI assistant. Then just talk to it:
+Use the [portable prompts](moodle-killer/references/AGENT-PROMPTS.md) or talk to an assistant that has loaded the optional skill:
 
 | What you want | What to say |
 |---|---|
@@ -110,7 +113,7 @@ The full command list lives in "🛠️ Advanced" below.
 <details open>
 <summary><b>1. Are my credentials safe?</b></summary>
 
-**100% Safe.** Once you install this tool, it belongs entirely to you. All credentials and configs are strictly encrypted locally under `~/.moodle-killer/`. They are never sent to me, nor will your AI assistant leak them online.
+Bitwarden mode keeps a vault item reference in the config. With direct terminal login, the password is stored in plaintext in the local user config with mode 600 on POSIX. External delivery sends the rendered summary to the chosen destination.
 </details>
 
 <details open>
@@ -122,7 +125,7 @@ By default, files are saved in the `Moodle/` directory under your user home dire
 <details open>
 <summary><b>3. Does it support my university?</b></summary>
 
-It works out of the box with any Moodle instance using standard form login (default is Xiamen University Malaysia `https://l.xmu.edu.my`). If your university uses Moodle, just provide your school's Moodle URL during setup. *(Note: Mandatory CAS SSO redirects and forced 2FA are currently not supported).*
+You can try a school that uses Moodle's standard login form. Use `mk login` and `mk test` to check the school's login and course access.
 </details>
 
 <details>
@@ -140,7 +143,7 @@ Totally reasonable. Issues might stem from unexpected site layouts or quirks in 
 <details>
 <summary><b>6. This tool doesn't have my first language?</b></summary>
 
-This tool is temporarily built with XMUM students in mind, but students worldwide whose universities use Moodle can also use it by changing the default URL. I will continuously add more language localizations. Feel free to open an issue if your language isn't supported yet!
+The setup guide is available in Chinese and English. Use the login and preview checks above when trying a different university.
 </details>
 
 ---
@@ -172,7 +175,8 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 |---|---|
 | `mk` | Show current status (monitored courses, last scan, next run) |
 | `mk gui` | Launch pure-white minimalist desktop toolbar (visual one-click controls) |
-| `mk quick-setup` | One-shot setup (username + password, auto discovers courses and creates folders) |
+| `mk login` | Verify login in your own terminal, with optional Bitwarden credentials |
+| `mk fresh --report-only` | Run a live scan and return the final JSON notification for external delivery |
 | `mk rebind [path]` | Rebind root and course paths after moving Moodle folder |
 | `mk setup` | Step-by-step interactive setup wizard |
 | `mk fresh` | Run a full scan immediately (download slides, update state) |
@@ -187,7 +191,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 Default is `auto` (native OS notifications). Additional channels can be configured:
 * **Telegram**: Direct message delivery via Telegram Bot Token & Chat ID.
-* **Webhook**: DingTalk, Feishu, WeChat Work, or custom webhooks.
+* **Webhook**: JSON POST with `{"text": "…"}` for endpoints that accept this format.
 * **ntfy**: Zero-registration instant push notifications to your mobile phone.
 * **Local Notifications**: macOS Notification Center / Windows Toast.
 

@@ -3,6 +3,7 @@
 config.yaml
 user_requirements.md
 courses.json
+teams_sources.json
 out/
 state/
 logs/

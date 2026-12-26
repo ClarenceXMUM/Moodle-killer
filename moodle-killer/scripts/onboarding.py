@@ -234,7 +234,7 @@ def verify_login(cfg=None):
         client = MoodleClient()
         with contextlib.redirect_stdout(io.StringIO()):  # 客户端自己也会打印，这里只要结果
             ok = bool(client.login())
-        return ok, "登录成功，账号可用"
+        return ok, "登录成功，账号可用" if ok else "未能确认 Moodle 登录，请在本机检查登录方式"
     except SystemExit as e:
         return False, str(e)
     except Exception as e:
@@ -273,15 +273,16 @@ def discover_and_pick(interactive=True, auto_all=False):
             idxs = [int(x) for x in raw.replace("，", ",").split(",") if x.strip().isdigit()]
             selected = [found[i - 1] for i in idxs if 1 <= i <= len(found)]
 
-    base = os.path.expanduser(cs.get_path(cfg, "download.root") or "~/School")
+    base = cs.download_root(cfg)
     courses = cs.load_courses()
     for c in selected:
-        key = c["name"].lower()
-        key = "".join(ch if (ch.isalnum() or ch in "_-") else "_" for ch in key)
-        key = key.strip("_")[:24] or "course%s" % c["id"]
-        courses.setdefault(key, {})
+        key = cs.course_key(c["name"], c["id"])
+        if key in courses and str(courses[key].get("id")) != str(c["id"]):
+            key += "_%s" % c["id"]
+        if key not in courses:
+            courses[key] = {"baseline_pending": not cs.state_path(c["id"]).exists()}
         courses[key].update({"id": c["id"], "name": c["name"]})
-        courses[key].setdefault("path", os.path.join(base, c["name"], ""))
+        courses[key].setdefault("path", os.path.join(base, cs.render_folder_name(c, cfg=cfg), ""))
         courses[key].setdefault("mute", False)
         # 命名规则要用的课程代号与短名（课名里抠 → MAT203；抠不到 → Moodle 短名）
         if c.get("shortname"):
@@ -293,6 +294,7 @@ def discover_and_pick(interactive=True, auto_all=False):
             code = ""
         if code:
             courses[key].setdefault("code", code)
+        cs.unignore_course(c["id"])
     cs.save_courses(courses)
     return True, "已选 %d 门课，配置写入 %s" % (len(selected), cs.courses_path())
 
@@ -562,8 +564,10 @@ def pick_course_dirs(root, interactive=True, cfg=None):
 
 # ── 定时任务安装 ───────────────────────────────────────────────────────────
 def _runner_command(python=None):
+    installed = cs.app_dir() / "scripts" / "moodle_prep.py"
+    script = installed if installed.is_file() else cs.SKILL_DIR / "scripts" / "moodle_prep.py"
     return ps.command_line([python or sys.executable or "python3",
-                            os.path.join(os.path.dirname(os.path.abspath(__file__)), "moodle_prep.py")])
+                            script])
 
 
 def install_schedule(kind="auto", python=None):
@@ -573,6 +577,19 @@ def install_schedule(kind="auto", python=None):
     `python`：用哪个解释器跑（安装时传专属环境里的那个，免得又退回系统自带那份）。
     """
     cfg = cs.load_config()
+    if kind not in ("manual", "off") and cs.get_path(cfg, "moodle.auth") == "bitwarden":
+        return False, ("Bitwarden 需要执行环境提供已解锁会话。请使用已配置凭据的可信外部任务，"
+                       "并在那个环境中先运行 mk test。")
+    # 守卫：已有宿主平台（Hermes）定时任务时，绝不再装系统定时器 —— 两个调度源会互相抢信号。
+    if str(kind or "auto").lower() not in ("manual", "off", "none"):
+        try:
+            host_jobs = [] if ps.in_sandbox() else [
+                j for j in (ps._host_scheduler_jobs() or []) if j.get("enabled", True) is not False]
+        except Exception:
+            host_jobs = []
+        if host_jobs:
+            return False, ("已挂在 Hermes 定时任务上，不再装系统定时器（两个调度源会双跑、互相抢信号）；"
+                           "要换系统定时器请先 mk schedule off 再删掉 Hermes 那条任务")
     times = cs.get_path(cfg, "delivery.schedule") or ["08:30"]
     cmd = _runner_command(python=python)
     log = cs.logs_dir() / "moodle.log"
@@ -650,9 +667,20 @@ def list_questions(advanced=False):
     return out
 
 
-def quick_setup(username=None, password=None, url=None, root=None, as_json=False):
-    """一键全自动配置：输入账号密码 -> 自动验证 -> 自动发现课程 -> 自动建 Moodle/ 目录 -> 开启默认排期。"""
+def quick_setup(username=None, password=None, url=None, root=None, as_json=False, bitwarden_item=None):
+    """验证登录并初始化课程，调度由用户在试跑通过后启用。"""
     cs.init_home()
+
+    def fail(message):
+        if as_json:
+            print(json.dumps({"ok": False, "error": message}, ensure_ascii=False))
+        else:
+            print("❌ " + message)
+        return 2
+
+    cfg = cs.load_config()
+    if cs.get_path(cfg, "moodle.auth") == "bitwarden" and not bitwarden_item:
+        return fail("当前登录由 Bitwarden 提供。请在本机终端运行 mk login。")
 
     if not username:
         if sys.stdin.isatty():
@@ -695,44 +723,51 @@ def quick_setup(username=None, password=None, url=None, root=None, as_json=False
             print("❌ " + err)
         return 2
 
-    cfg = cs.load_config()
+    old_url = cs.get_path(cfg, "moodle.url") or ""
+    courses = cs.load_courses()
     if url:
+        if courses and old_url.rstrip("/") != url.strip().rstrip("/"):
+            return fail("已有课程绑定到另一个 Moodle 站点。切换学校请使用独立的 MOODLE_KILLER_HOME。")
         cs.set_path(cfg, "moodle.url", url.strip())
     elif not cs.get_path(cfg, "moodle.url"):
         cs.set_path(cfg, "moodle.url", "https://l.xmu.edu.my")
-
-    cs.set_path(cfg, "moodle.user", str(username).strip())
-    cs.set_path(cfg, "moodle.password", str(password).strip())
-    cs.save_config(cfg)
+    # 网址必须先过 https 校验：登录会把密码 POST 过去，http 等于明文外发
+    try:
+        from moodle_client import validate_base_url
+        ok_url, why_url = validate_base_url(
+            cs.get_path(cfg, "moodle.url"),
+            allow_insecure=bool(cs.get_path(cfg, "moodle.allow_insecure")))
+    except Exception:
+        ok_url, why_url = True, ""
+    if not ok_url:
+        if as_json:
+            print(json.dumps({"ok": False, "error": why_url}, ensure_ascii=False, indent=2))
+        else:
+            print("  ❌ " + why_url)
+        return 2
 
     if not as_json:
         print(_c("90", "\n  正在验证登录学校 Moodle ..."))
 
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from moodle_client import MoodleClient
-    client = MoodleClient()
-    logged_in = False
+    client = MoodleClient(base_url=cs.get_path(cfg, "moodle.url"), username=username, password=password)
     try:
         with contextlib.redirect_stdout(io.StringIO()):
             logged_in = bool(client.login())
-    except Exception as e:
-        err_msg = "登录失败：%s" % e
-        if as_json:
-            print(json.dumps({"ok": False, "error": err_msg}, ensure_ascii=False, indent=2))
-        else:
-            print("  ❌ " + err_msg)
-        return 2
+    except Exception as exc:
+        return fail("连接学校 Moodle 失败（%s）。请检查站点网址与网络。" % type(exc).__name__)
 
     if not logged_in:
-        err_msg = "登录失败：学号或密码错误，请检查后再试。"
-        if as_json:
-            print(json.dumps({"ok": False, "error": err_msg}, ensure_ascii=False, indent=2))
-        else:
-            print("  ❌ " + err_msg)
-        return 2
+        return fail("未能确认 Moodle 登录。请在浏览器核对账号、站点及是否需要 SSO 或二次验证。")
+
+    if bitwarden_item:
+        cfg["moodle"].update(auth="bitwarden", bitwarden_item=bitwarden_item, user="", password="")
+    else:
+        cfg["moodle"].update(user=str(username).strip(), password=str(password))
 
     if not as_json:
-        print("  ✅ 登录成功！正在抓取当前学期所有在读课程 ...")
+        print("  ✅ 登录成功！正在抓取你在 Moodle 上的课程 ...")
 
     # 确定课件总目录
     if not root:
@@ -750,14 +785,20 @@ def quick_setup(username=None, password=None, url=None, root=None, as_json=False
     except Exception:
         found = []
 
-    courses = cs.load_courses()
+    current = [c for c in found if c.get("timeline") == "inprogress"]
+    course_hint = "" if current else "登录已验证。请运行 mk add，手动选择要监控的课程。"
+    known = {str(c.get("id")) for c in courses.values() if isinstance(c, dict)}
+    known.update(cs.load_ignored())
     tpl = cs.get_path(cfg, "download.folder_template") or "{code} {name}"
     attached = []
 
-    for c in found:
-        key = c["name"].lower()
-        key = "".join(ch if (ch.isalnum() or ch in "_-") else "_" for ch in key)
-        key = key.strip("_")[:24] or ("course%s" % c["id"])
+    for c in current:
+        cid = str(c["id"])
+        if cid in known:
+            continue
+        key = cs.course_key(c["name"], c["id"])
+        if key in courses:
+            key += "_" + cid
 
         code = ""
         try:
@@ -766,12 +807,14 @@ def quick_setup(username=None, password=None, url=None, root=None, as_json=False
         except Exception:
             pass
 
-        entry = courses.get(key, {})
-        entry.update({
+        entry = {
             "id": c["id"],
             "name": c["name"],
             "mute": False
-        })
+        }
+        if not cs.state_path(c["id"]).exists():
+            # 首轮只建基线、不下载历史文件（用户想全下：mk fresh --backfill）
+            entry["baseline_pending"] = True
         if c.get("shortname"):
             entry["shortname"] = c["shortname"]
         if code:
@@ -785,6 +828,7 @@ def quick_setup(username=None, password=None, url=None, root=None, as_json=False
             pass
         entry["path"] = course_dir
         courses[key] = entry
+        known.add(cid)
         attached.append({
             "id": c["id"],
             "name": c["name"],
@@ -795,49 +839,41 @@ def quick_setup(username=None, password=None, url=None, root=None, as_json=False
 
     cs.save_courses(courses)
 
-    # 默认推送与排期
+    # 默认推送与排期（一天两次：早上一次 + 晚上一次，覆盖当天新发/当晚截止的作业）
     if not cs.get_path(cfg, "delivery.schedule"):
-        cs.set_path(cfg, "delivery.schedule", ["08:30"])
+        cs.set_path(cfg, "delivery.schedule", ["08:30", "19:30"])
     if not cs.get_path(cfg, "delivery.channel"):
         cs.set_path(cfg, "delivery.channel", "auto")
     if not cs.get_path(cfg, "output.mode"):
         cs.set_path(cfg, "output.mode", "heartbeat")
     cs.save_config(cfg)
 
-    try:
-        import mk
-        mk._sync_scheduler(cfg)
-    except Exception:
-        pass
-
     clear_progress()
 
     if as_json:
         res = {
             "ok": True,
-            "message": "配置成功",
+            "message": course_hint or "登录已验证",
             "root": root,
             "courses_count": len(attached),
             "courses": attached,
-            "schedule": "每天 08:30",
+            "schedule": cs.get_path(cfg, "delivery.schedule"),
             "channel": cs.get_path(cfg, "delivery.channel")
         }
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
 
-    print(_c("1", "\n🎉 Moodle-killer 配置完成！\n"))
+    print(_c("1", "\n✅ Moodle 登录已验证。\n"))
     if attached:
-        print("  📘 已接管这学期的 %d 门课程：" % len(attached))
+        print("  📘 已新增 %d 门在读课程：" % len(attached))
         for it in attached:
             code_tag = ("[%s] " % it["code"]) if it["code"] else ""
             print("    • %s%s" % (code_tag, it["name"]))
-    else:
-        print("  ⚠️ 暂未发现当前在读课程（可能未到开课时间或选课为空）。")
+    if course_hint:
+        print("  " + course_hint)
 
     print("\n  📁 课件同步文件夹：%s" % root)
-    print("  ⏰ 自动检查时间：每天早上 08:30")
-    print(_c("90", "\n  💡 提示：平时无需任何手动操作。"))
-    print(_c("90", "  如果移动了 Moodle 文件夹或想改提醒时间，随时跟 AI 助手说一声即可。\n"))
+    print("  下一步：mk test 试跑，mk schedule 查看已有任务。")
     return 0
 
 

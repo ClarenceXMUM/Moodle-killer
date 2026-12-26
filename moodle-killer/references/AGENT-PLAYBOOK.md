@@ -23,8 +23,8 @@ mk doctor          # 如果有问题，这里直接说哪坏了
 | 「推送时间改成 7 点」 | `delivery.schedule` | `mk set 时间 07:00` |
 | 「早上晚上各推一次」 | `delivery.schedule` | `mk set 时间 08:30,20:00` |
 | 「周末别推了」 | `delivery.weekend` | `mk set 周末 false` |
-| 「推到 Telegram」 | `delivery.channel` + token | `mk channel telegram`，再 `mk set delivery.telegram.bot_token <token>`、`mk set delivery.telegram.chat_id <id>` |
-| 「手机上收」 | `delivery.channel=ntfy` | `mk channel ntfy`，再 `mk set delivery.ntfy.topic <自己起的名>` |
+| 「推到 Telegram」 | `delivery.channel` + token | `mk channel telegram`。用户在本机通过 `mk set delivery.telegram.bot_token -` 隐藏输入，再设置 Chat ID。 |
+| 「手机上收」 | `delivery.channel=ntfy` | `mk channel ntfy`。用户在本机用 `mk set delivery.ntfy.topic -` 输入主题。 |
 | 「别推了，安静点」 | `output.mode=silent` | `mk output silent` |
 | 「只要紧急的」 | `output.mode=urgent` | `mk output urgent` |
 | 「每天给我一条汇总」 | `output.mode=digest` | `mk output digest` |
@@ -42,7 +42,7 @@ mk doctor          # 如果有问题，这里直接说哪坏了
 | 「下载的文件名看不懂 / 想要带课号」 | `download.naming` | `mk naming`（拿你自己的课演示）→ `mk naming default` / `plain` / `original` / `custom` |
 | 「想要文件名带日期/类型」 | `download.name_template` | `mk set 命名 custom` + `mk set 命名模板 "{code}-{date}-{name}"` |
 | 「课号不对 / 这门课不是 MAT 开头」 | 该课的 `code` | 在 `courses.json` 那门课里加 `"code": "你想用的"`（手填优先） |
-| 「换账号 / 密码错了」 | `moodle.user` / `moodle.password` | `mk setup` 重问第 1 块，或 `mk set 密码 xxx` |
+| 「换账号 / 密码错了」 | 登录来源 | 用户在可信本机终端运行 `mk login`，或按 [Bitwarden 指引](BITWARDEN.md) 检查该条目 |
 | 「什么该推什么不该推」 | `user_requirements.md` | 见下面第三节 |
 | 「加个关键词规则」 | 脚本里的 `RULES` | 见下面第四节 |
 
@@ -62,7 +62,7 @@ mk doctor          # 如果有问题，这里直接说哪坏了
 模板在 `moodle-killer/templates/user_requirements.example.md`。用户没写过就直接从模板复制：
 
 ```bash
-cp ~/Projects/Moodle-killer/moodle-killer/templates/user_requirements.example.md ~/.moodle-killer/user_requirements.md
+cp ~/.moodle-killer/app/templates/user_requirements.example.md ~/.moodle-killer/user_requirements.md
 ```
 
 ---
@@ -113,6 +113,6 @@ mk doctor      # 体检：登录/课程/定时/权限/依赖逐项检查
 ## 六、不要做的事
 
 - ❌ 不要手改 `~/.moodle-killer/config.yaml` 的缩进（用 `mk set`）
-- ❌ 不要把密码写进任何会进 git 的文件（只进 `~/.moodle-killer/config.yaml`）
+- 凭据和通知密钥由用户在可信本机环境输入。排障时只读取需要的脱敏结果。
 - ❌ 不要同时装两种定时器（Hermes cron + launchd 会双推）
 - ❌ 不要在用户没要求时扩大范围（别顺手重构脚本）

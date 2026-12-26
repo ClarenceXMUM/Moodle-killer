@@ -9,15 +9,17 @@
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `moodle.url` | `https://l.xmu.edu.my` | 学校 Moodle 地址 |
+| `moodle.url` | `https://l.xmu.edu.my` | 学校 Moodle 地址（只接受 https；http 会拒绝） |
 | `moodle.user` | 空 | 学号 / 用户名 |
-| `moodle.password` | 空 | 密码（只存本机，权限 600） |
+| `moodle.password` | 空 | 密码（只存本机，权限 600，**未加密**；优先用 `mk login` 自己输） |
+| `moodle.auth` / `moodle.bitwarden_item` | 空 | 按 [Bitwarden 指引](BITWARDEN.md) 绑定条目，运行时从本机 CLI 读取凭据 |
+| `moodle.allow_insecure` | `false` | 高级：显式允许 http 的 Moodle 网址（密码会明文外发，别乱开） |
 
 ## 推送时间
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `delivery.schedule` | `08:30` | 一个或多个时间点，逗号隔开：`08:30,20:00` |
+| `delivery.schedule` | `08:30,19:30` | 系统定时启用后使用这些时间。外部任务在各自的运行平台设置。 |
 | `delivery.weekend` | `true` | 周末是否推送 |
 | `delivery.timezone` | `Asia/Kuala_Lumpur` | 时区（影响倒计时和「下次推送」） |
 
@@ -30,11 +32,11 @@
 | `delivery.telegram.chat_id` | 空 | 给 bot 发条消息后用 `getUpdates` 拿 |
 | `delivery.ntfy.server` | `https://ntfy.sh` | 可自建 |
 | `delivery.ntfy.topic` | 空 | 自己起个别人猜不到的名字 |
-| `delivery.webhook.url` | 空 | POST `{"text": "..."}`，钉钉/飞书/企业微信都能接 |
+| `delivery.webhook.url` | 空 | 向能接受 `{"text": "..."}` 的接口发送 JSON POST |
 | `delivery.whatsapp.to` | 空 | 国际格式，如 `60123456789`（走 Hermes 网关） |
 | `delivery.email.to` | 空 | 备用 |
 
-> **默认 `auto`：跟着你的平台走。** 装了 Hermes 就走 Hermes，配了 Telegram 就走 Telegram，都没有就用本机通知（macOS 通知中心 / Windows 通知）。`mk status` 会告诉你它最后选了哪条路、为什么。
+> **默认 `auto` 使用本机通知。** 外部 Agent 可用 `mk fresh --report-only` 获取渲染后的通知，由运行平台投递。遗留 Hermes 通道仍接受已有任务的投递标记。
 >
 > 通道只是「消息从哪出去」。同一个通道配多份凭据不会自动切换，`delivery.channel` 指哪个就用哪个。
 
@@ -161,7 +163,7 @@ Other:      []      # 兜底
 | `advanced.verify_strict` | `true` | 结构性校验不过就不推（登录/缺课/来源不可用）。逐文件的 `⚠` 警告不受影响 —— 报告照发 |
 | `advanced.keep_days` | `30` | 状态文件保留天数，0 = 永久 |
 | `advanced.paused` | `false` | 暂停推送（脚本照跑，不推） |
-| `completion.mark_done` | `true` | 真跑时把下载成功的活动勾成 Moodle 的 Done（保持课程进度条）。永不取消，只勾 |
+| `completion.mark_done` | 新安装为 `false` | 启用后，真跑时把下载成功的活动勾成 Moodle 的 Done。已有配置沿用原值。 |
 | `completion.max_marks` | `15` | 单轮最多勾几条；超过就**一条都不勾**（防状态重算导致的批量误勾），报出来让你确认 |
 
 ---

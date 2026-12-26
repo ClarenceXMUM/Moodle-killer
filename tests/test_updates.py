@@ -142,6 +142,43 @@ class BucketStructureTests(Isolated):
         self.assertEqual(self.bucket("Permutation Groups.pdf", course=["MAT203", "y"]), "Other")
         self.assertEqual(self.bucket("MPU1022-MACC-Act-2009.pdf", course="MPU3322"), "General")
 
+    def test_course_can_build_its_own_new_bucket(self):
+        # 机制：某门课可以建一个全局表里没有的桶（排在兜底桶之前、不外溢到别的课）
+        cfg = cs.load_config()
+        cs.set_path(cfg, "download.bucket_rules_by_course",
+                    {"MAT211": {"Handout": ["subgroup", "permutation", "group"]}})
+        cs.save_config(cfg)
+        self.assertEqual(self.bucket("Permutation Groups.pdf", course="MAT211"), "Handout")
+        self.assertEqual(self.bucket("Subgroups and Normal Subgroups", course="MAT211"), "Handout")
+        self.assertEqual(self.bucket("Permutation Groups.pdf", course="MAT203"), "Other")
+        # 新桶必须排在兜底桶之前（否则永远轮不到它）
+        rules, fallback = mc.bucket_rules(cs.load_config(), course="MAT211")
+        self.assertLess(list(rules).index("Handout"), list(rules).index(fallback))
+
+    def test_per_course_words_join_an_existing_bucket_without_losing_global_ones(self):
+        # 真机（2026-10-20）：MAT211 的讲义按知识点命名，全局关键词认不出 →
+        # 给「Lecture Slides」补这门课的词；全局词和课程词都还在。
+        cfg = cs.load_config()
+        cs.set_path(cfg, "download.bucket_rules_by_course",
+                    {"MAT211": {"Lecture Slides": ["group", "permutation"]}})
+        cs.save_config(cfg)
+        self.assertEqual(self.bucket("Permutation Groups.pdf", course="MAT211"), "Lecture Slides")
+        self.assertEqual(self.bucket("MPU3322-MODULE-2.pptx"), "Lecture Slides")   # 全局词仍在
+        rules, _fallback = mc.bucket_rules(cs.load_config(), course="MAT211")
+        self.assertIn("slide", rules["Lecture Slides"])
+        self.assertIn("group", rules["Lecture Slides"])
+
+    def test_per_course_bucket_can_beat_a_global_word_when_the_course_says_so(self):
+        # 真机踩到的顺序坑：MAT211 原来把 group/permutation 配给 Lecture Notes（全局顺序更靠前），
+        # 于是「讲义」永远先被 Lecture Notes 抢走。改判前得把该课原来的词撤掉。
+        cfg = cs.load_config()
+        cs.set_path(cfg, "download.bucket_rules_by_course",
+                    {"MAT211": {"Handout": ["group", "permutation"], "Lecture Notes": []}})
+        cs.save_config(cfg)
+        self.assertEqual(self.bucket("Permutation Groups.pdf", course="MAT211"), "Handout")
+        self.assertEqual(self.bucket("Lecture Notes / Week 3.2.pdf", course="MAT211"),
+                         "Lecture Notes")     # 来源名里的全局词照样管用
+
     def test_unknown_course_identifier_changes_nothing(self):
         cfg = cs.load_config()
         cs.set_path(cfg, "download.bucket_rules_by_course", {"NOPE": {"General": ["course information"]}})

@@ -25,6 +25,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 try:
@@ -49,10 +50,11 @@ LEGACY = {
 
 # ── 默认配置（全新用户的起点；全部可用 mk set 改） ────────────────────────────
 DEFAULTS = {
-    "moodle": {"url": "https://l.xmu.edu.my", "user": "", "password": ""},
+    "moodle": {"url": "https://l.xmu.edu.my", "user": "", "password": "",
+               "allow_insecure": False},
     "delivery": {
         "channel": "auto",              # auto|hermes|whatsapp|telegram|webhook|ntfy|local|none
-        "schedule": ["08:30"],          # 一个或多个 HH:MM
+        "schedule": ["08:30", "19:30"], # 一个或多个 HH:MM（早晚各一次，覆盖当天新发/当晚截止）
         "weekend": True,                # 周末是否推送
         "timezone": "Asia/Kuala_Lumpur",
         "telegram": {"bot_token": "", "chat_id": ""},
@@ -141,6 +143,8 @@ KEY_META = {
     "moodle.url": dict(label="Moodle 站点地址", type="str", example="https://l.xmu.edu.my"),
     "moodle.user": dict(label="学号 / 用户名", type="str"),
     "moodle.password": dict(label="密码", type="secret"),
+    "moodle.allow_insecure": dict(label="允许 http 的 Moodle 网址（密码会明文发出去）",
+                                  type="bool", advanced=True),
     "delivery.channel": dict(label="推送到哪", type="choice",
                              choices=["auto", "hermes", "whatsapp", "telegram", "webhook",
                                       "ntfy", "local", "none"]),
@@ -149,9 +153,9 @@ KEY_META = {
     "delivery.timezone": dict(label="时区", type="str", example="Asia/Kuala_Lumpur"),
     "delivery.telegram.bot_token": dict(label="Telegram Bot Token", type="secret"),
     "delivery.telegram.chat_id": dict(label="Telegram Chat ID", type="str"),
-    "delivery.webhook.url": dict(label="Webhook 地址", type="str"),
+    "delivery.webhook.url": dict(label="Webhook 地址", type="secret"),
     "delivery.ntfy.server": dict(label="ntfy 服务器", type="str", example="https://ntfy.sh"),
-    "delivery.ntfy.topic": dict(label="ntfy 主题（自己起个别人猜不到的名字）", type="str"),
+    "delivery.ntfy.topic": dict(label="ntfy 主题（自己起个别人猜不到的名字）", type="secret"),
     "delivery.whatsapp.to": dict(label="WhatsApp 号码", type="str", example="60123456789"),
     "delivery.email.to": dict(label="邮箱地址", type="str"),
     "download.root": dict(label="下载根目录", type="path", example=ps.path_example()),
@@ -257,9 +261,14 @@ CHANNEL_LABELS = {
 # ── 路径 ───────────────────────────────────────────────────────────────────
 def home() -> Path:
     """用户数据目录。MOODLE_KILLER_HOME 可覆盖（多账号/测试用）。"""
-    p = Path(os.path.expanduser(os.environ.get(ENV_HOME) or DEFAULT_HOME))
+    installed_home = str(SKILL_DIR.parent) if SKILL_DIR.name == "app" else DEFAULT_HOME
+    p = Path(os.path.expanduser(os.environ.get(ENV_HOME) or installed_home))
     p.mkdir(parents=True, exist_ok=True)
     return p
+
+
+def app_dir() -> Path:
+    return home() / "app"
 
 
 def _first_existing(paths):
@@ -446,8 +455,11 @@ def load_config() -> dict:
                 print("[warn] config.yaml 解析失败: %s" % e, file=sys.stderr)
     m = cfg.setdefault("moodle", {})
     m["url"] = os.getenv("MOODLE_URL", m.get("url") or "")
-    m["user"] = os.getenv("MOODLE_USER", m.get("user") or "")
-    m["password"] = os.getenv("MOODLE_PASS", m.get("password") or "")
+    if m.get("auth") == "bitwarden":
+        m.update(user="", password="")
+    else:
+        m["user"] = os.getenv("MOODLE_USER", m.get("user") or "")
+        m["password"] = os.getenv("MOODLE_PASS", m.get("password") or "")
     return cfg
 
 
@@ -456,15 +468,17 @@ def save_config(cfg: dict) -> Path:
     if yaml is None:
         raise RuntimeError("缺少 PyYAML：pip install PyYAML")
     p = home() / "config.yaml"
-    tmp = p.with_suffix(".yaml.tmp")
+    if get_path(cfg, "moodle.auth") == "bitwarden":
+        cfg = copy.deepcopy(cfg)
+        cfg["moodle"].update(user="", password="")
     text = yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False, default_flow_style=False)
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(str(tmp), str(p))
-    if not ps.is_windows():          # Windows 没有 POSIX 权限位，靠用户目录隔离
-        try:
-            os.chmod(str(p), 0o600)
-        except OSError:
-            pass
+    fd, tmp = tempfile.mkstemp(prefix=".config-", suffix=".tmp", dir=p.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(text)
+        os.replace(tmp, p)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
     return p
 
 
@@ -539,6 +553,8 @@ def course_rule_extra(cfg=None, course=None):
 # Moodle 的课名长这样：`MAT203 Statistics 2026/09 Koh Siew Khew`
 #   = 代号 + 课名 + 学期号 + 老师。把它拆成字段，用户用模板自由组合。
 _CODE_TOKEN_RE = re.compile(r"\b[A-Za-z]{2,6}[\s/-]?\d{2,4}\b")   # MAT203 / MPU1022 / MAT418
+# 紧凑版：中间不许有空格/斜杠。只在「整名」上兜底用 —— 见 split_course_name 里的说明。
+_CODE_TOKEN_STRICT_RE = re.compile(r"\b[A-Za-z]{2,6}\d{2,4}\b")     # MAT203 / MPU1022
 _SEMESTER_RE = re.compile(r"\b(\d{4})\s*[/-]\s*(\d{1,2})\b")       # 2026/09
 _ILLEGAL_RE = re.compile(r'[\\/:*?"<>|]')                             # 路径里不能出现的字符
 
@@ -577,7 +593,13 @@ def split_course_name(fullname, code="", shortname="", code_source=""):
                                            "material-name", "teams")
     if not trusted:
         stored = ""
-    real = _CODE_TOKEN_RE.search(head) or _CODE_TOKEN_RE.search(raw)
+    real = _CODE_TOKEN_RE.search(head)
+    if not real:
+        # 兜底：整名里找**紧挨着**的代号（MAT203）。不能沿用允许空格的 _CODE_TOKEN_RE：
+        # 整名里带学期号，「… II 2026/04 …」会被读成代号 `II2026`、
+        # 「G0180 Mathematical Theory of Games 2026/02」会被读成 `Games2026`（2026-10-14 实测），
+        # 而这两个假代号会直接落到新用户的文件夹名上（`II2026 Linear Algebra II`）。
+        real = _CODE_TOKEN_STRICT_RE.search(raw)
     if (stored and re.fullmatch(r"[A-Za-z0-9]{2,8}", stored)
             and stored.lower() in raw.lower()):
         # 课名里同时挂着多个代号时（实测：「MPU1022/MPU3322 …」，按入学批次分，
@@ -981,7 +1003,19 @@ def init_home(force=False):
         (h / d).mkdir(parents=True, exist_ok=True)
     cfg_file = h / "config.yaml"
     if force or not cfg_file.exists():
-        save_config(copy.deepcopy(DEFAULTS))
+        try:
+            cfg = copy.deepcopy(DEFAULTS)
+            # 老配置通过 DEFAULTS 补齐，首次安装单独关闭写回。
+            cfg["completion"]["mark_done"] = False
+            save_config(cfg)
+        except RuntimeError as e:
+            # 全新机器第一次装：这时候跑安装脚本的解释器还没装 PyYAML（依赖是装进专属环境里的），
+            # 不能因为「写不出默认配置」把整个安装挡死 —— 装完专属环境后第一次跑 mk 会自动补上。
+            if yaml is None:
+                print("[warn] 暂时写不出默认配置（%s）；装好后第一次跑 mk 会自动补上。" % e,
+                      file=sys.stderr)
+            else:
+                raise
     req = h / "user_requirements.md"
     if not req.exists():
         tpl = SKILL_DIR / "templates" / "user_requirements.example.md"
@@ -993,7 +1027,11 @@ def init_home(force=False):
 def credentials_ok(cfg=None):
     cfg = cfg or load_config()
     m = cfg.get("moodle", {})
-    return bool(m.get("url") and m.get("user") and m.get("password"))
+    if not m.get("url"):
+        return False
+    if m.get("auth") == "bitwarden":
+        return bool(m.get("bitwarden_item"))
+    return m.get("auth") == "macos-keychain" or bool(m.get("user") and m.get("password"))
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ moodle:
   url: https://l.xmu.edu.my      # 你的 Moodle 站点根地址
   user: ""                        # 学号 / 用户名
   password: ""                    # 密码（只存本机，权限 600）
+  # Bitwarden 用户通过 mk login --bitwarden ITEM_ID 绑定条目
 
 # --- 什么时候推 ---
 delivery:
@@ -39,7 +40,7 @@ delivery:
 
 # --- 文件下载到哪 ---
 download:
-  root: ~/School                  # 根目录
+  root: ~/Moodle                  # 根目录；不填就按系统习惯给（macOS/Linux: ~/Moodle，Windows: ~/Documents/Moodle）
   per_course: true                # 每门课一个子文件夹
   # 课内怎么编排（2026-10-06 起的新默认）
   #   bucket = 按类别桶归档：教材/讲义/习题各归各的（推荐）

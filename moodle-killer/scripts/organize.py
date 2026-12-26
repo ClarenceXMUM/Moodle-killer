@@ -178,8 +178,14 @@ def save_records(cid, records):
         pass
 
 
-def plan_course(course_key, entry, cfg):
-    """一门课的归位计划（只读，不写任何东西）。返回条目列表。"""
+def plan_course(course_key, entry, cfg, adopt_orphans=False):
+    """一门课的归位计划（只读，不写任何东西）。返回条目列表。
+
+    `adopt_orphans=True` 时多救一类文件：**没有归属记录、落在兜底桶（Other）里、
+    但按当前规则判得出该去别的桶**的老文件（2026-10-20 用户两次踩到：
+    MAT211 的讲义、MPU3322 的 MODULE 3 都被丢进 Other 后再也不动）。
+    只救兜底桶 —— 用户自建目录（`笔记/`、`R/`）和别的桶里的手工摆放仍然一律不动。
+    """
     items = []
     path = str((entry or {}).get("path") or "")
     cid = (entry or {}).get("id")
@@ -197,6 +203,7 @@ def plan_course(course_key, entry, cfg):
         return items
     records = _load_records(cid)
     refs = cs.course_refs(entry, course_key)
+    _rules, fallback = mc.bucket_rules(cfg, course=refs)
     index = _index_course(path, code)
 
     def add(status, why, src="", dst="", key="", flip=None):
@@ -280,6 +287,16 @@ def plan_course(course_key, entry, cfg):
                 src=src, key=key)
             continue
         if have != ROOT:
+            # 无记录 + 落在兜底桶里 + 现在判得出别的桶 → 只有显式 --adopt-orphans 才救
+            # （默认不动：那条「人工摆过的位置不自动搬」的规矩不能因为方便就破）
+            if adopt_orphans and have == fallback and desired and desired != have:
+                dst = os.path.normpath(os.path.join(path, desired, os.path.basename(src)))
+                if os.path.exists(dst):
+                    add("跳过", "目标位置已经有同名文件（绝不覆盖）", src=src, dst=dst, key=key)
+                else:
+                    add("待搬", "「%s」里放错了（判出来是 %s）→ 搬过去" % (have, desired),
+                        src=src, dst=dst, key=key)
+                continue
             add("跳过", "在 %s/ 里，认不出是谁放的 → 不动" % have, key=key)
             continue
         dst = os.path.normpath(os.path.join(path, desired, os.path.basename(src)))
@@ -290,13 +307,13 @@ def plan_course(course_key, entry, cfg):
     return items
 
 
-def plan(courses, cfg):
+def plan(courses, cfg, adopt_orphans=False):
     """全部课程的归位计划。"""
     out = []
     for key, entry in sorted((courses or {}).items()):
         if not isinstance(entry, dict) or entry.get("mute"):
             continue
-        out.extend(plan_course(key, entry, cfg))
+        out.extend(plan_course(key, entry, cfg, adopt_orphans=adopt_orphans))
     return out
 
 

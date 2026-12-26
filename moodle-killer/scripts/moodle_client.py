@@ -38,6 +38,11 @@ except Exception:                                    # pragma: no cover
 #   Presentation    答辩/展示用的演示稿
 #   Other           关键词判不出来的一律进这里（兜底桶）
 #
+# 上面是**全局**桶表；某门课还能用 `download.bucket_rules_by_course` 给自己补词
+# （实测：MAT211 的讲义按知识点命名 `Permutation Groups` 之类，全局词认不出 →
+#  给已有的 `Lecture Slides` 补这门课的词。桶名也可以写成全局表里没有的新桶，
+#  会自动插在兜底桶之前。语义先对齐：**讲义 = Lecture Slides，笔记 = Lecture Notes**）。
+#
 # 三条配套规矩：
 #   ① **来源名与桶名重复时不再套一层**：`Lecture Notes` 这个桶不会变成
 #      `Lecture Notes/Lecture Notes (2026/09)/`，直接用桶名一级。
@@ -446,6 +451,29 @@ def _file_sig(url):
     return "%s/%s" % (rev, name)
 
 
+def validate_base_url(url, allow_insecure=False):
+    """校验 Moodle 站点地址。返回 (ok, message)。
+
+    只允许 https：登录会把账号密码 POST 过去，http 等于明文外发；
+    确实需要（内网/自签）必须显式开 moodle.allow_insecure。
+    """
+    raw = str(url or "").strip()
+    if not raw:
+        return False, "还没填 Moodle 网址（mk set url https://…）"
+    try:
+        p = urlparse(raw)
+    except Exception:
+        return False, "Moodle 网址读不出来：%s" % raw
+    if p.scheme not in ("http", "https") or not p.netloc:
+        return False, "Moodle 网址格式不对（要 https://…）：%s" % raw
+    if p.scheme != "https" and not allow_insecure:
+        # 本机回环（测试夹具 / 本地预览）不算外发，放行
+        if not ((p.hostname or "") in ("127.0.0.1", "localhost", "::1")):
+            return False, ("只允许 https 的 Moodle 网址（http 会把密码明文发出去）；"
+                           "确实要用 http，请设 moodle.allow_insecure=true")
+    return True, ""
+
+
 class MoodleClient:
     def __init__(self, base_url=None, username=None, password=None, state_dir=None):
         cfg = cs.load_config()
@@ -454,8 +482,15 @@ class MoodleClient:
         pwd = cs.get_path(cfg, "moodle.password") or ""
         self.cfg = cfg
         self.base_url = (base_url or url).rstrip("/")
+        _ok_url, _why_url = validate_base_url(
+            self.base_url, allow_insecure=bool(cs.get_path(cfg, "moodle.allow_insecure")))
+        if not _ok_url:
+            raise SystemExit("❌ " + _why_url)
         self.username = username or user
         self.password = password or pwd
+        auth = cs.get_path(cfg, "moodle.auth") if username is None and password is None else None
+        self._use_keychain = auth == "macos-keychain"
+        self._bitwarden_item = cs.get_path(cfg, "moodle.bitwarden_item") if auth == "bitwarden" else None
         self.state_dir = state_dir or str(cs.state_dir())
         os.makedirs(self.state_dir, exist_ok=True)
         self.session = requests.Session()
@@ -471,31 +506,75 @@ class MoodleClient:
         self._page_cache = {}
         # 每个课程的「链接相关提示」和「已报过抓不到的链接」（前者进报告，后者防天天报）
         self._link_notes = {}
-        self._creds_ok = bool(self.username and self.password)
+        self._creds_ok = self._use_keychain or bool(self._bitwarden_item or (self.username and self.password))
         # 最近一次取文件的「来源版本标记」（见模块级 _file_sig）；落地时记进状态
         self._last_sig = ""
         if not self._creds_ok:
-            raise SystemExit("❌ 还没填 Moodle 账号。跑 `mk setup`，或 `mk set 账号 你的学号` + `mk set 密码 xxx`")
+            raise SystemExit("❌ 还没填 Moodle 账号。请在本机终端运行 mk login。")
 
     # ---------- 登录 ----------
     def login(self):
-        r = self.session.get(f"{self.base_url}/login/index.php")
+        if self._use_keychain:
+            try:
+                from moodle_keychain import BASE_URL, authenticated_cookies, credentials
+
+                if self.base_url != BASE_URL:
+                    raise ValueError("Unexpected Moodle server")
+                cookies = authenticated_cookies(*credentials())
+                if not cookies:
+                    raise ValueError("Moodle session cookie unavailable")
+                for cookie in cookies:
+                    self.session.cookies.set(
+                        cookie["name"], cookie["value"], domain=cookie["domain"],
+                        path=cookie["path"], secure=cookie["secure"],
+                    )
+                print("✅ Playwright 登录成功")
+                return True
+            except Exception as error:
+                print(f"❌ 钥匙串或 Playwright 登录检查失败（{type(error).__name__}）")
+                return False
+        username, password = self.username, self.password
+        if self._bitwarden_item:
+            from moodle_bitwarden import login_fields
+
+            username, password = login_fields(self._bitwarden_item, self.base_url)
+        login_url = f"{self.base_url}/login/index.php"
+        r = self.session.get(login_url, timeout=30)
         r.raise_for_status()
         m = re.search(r'name="logintoken" value="([^"]+)"', r.text)
         if not m:
             print("❌ 找不到登录 token")
             return False
-        r = self.session.post(f"{self.base_url}/login/index.php", data={
-            "logintoken": m.group(1), "username": self.username, "password": self.password,
-        }, allow_redirects=True)
+        r = self.session.post(login_url, data={
+            "logintoken": m.group(1), "username": username, "password": password,
+        }, allow_redirects=False, timeout=30)
+        r.raise_for_status()
+        if r.status_code in (307, 308):
+            return False
+        if r.status_code in (301, 302, 303) and r.headers.get("Location"):
+            # 完成 Moodle 的登录后会话检查，跳转只发 GET。
+            target = urljoin(login_url, r.headers["Location"])
+            origin = urlparse(self.base_url)
+            destination = urlparse(target)
+            if (destination.scheme, destination.netloc) != (origin.scheme, origin.netloc):
+                return False
+            r = self.session.get(target, timeout=30)
+            r.raise_for_status()
         if "loginerrors" in r.text or "Invalid login" in r.text:
             print("❌ 登录失败（账号或密码错误）")
             return False
-        r = self.session.get(f"{self.base_url}/my/")
-        if self.username in r.text or "logout" in r.text.lower():
-            print("✅ 登录成功")
-            return True
-        print("⚠️ 登录态未确认，继续尝试")
+        r = self.session.get(f"{self.base_url}/my/", timeout=30)
+        if "loginerrors" in r.text or re.search(r'name="logintoken"', r.text):
+            print("❌ 登录失败（账号或密码不对）")
+            return False
+        # 决定性检查：Moodle 只给已登录会话发 sesskey。拿不到就是没登进去
+        # （被重定向到登录页 / SAML / 二次验证 / 维护页），不能「⚠️ 然后当成功」。
+        sess = (re.search(r'"sesskey":"(\w+)"', r.text)
+                or re.search(r'name="sesskey" value="(\w+)"', r.text))
+        if not sess:
+            print("❌ 登录未确认：没拿到 sesskey（可能被重定向到登录 / SSO / 二次验证 / 维护页）")
+            return False
+        print("✅ 登录成功")
         return True
 
     # ---------- 通知 ----------
@@ -663,18 +742,19 @@ class MoodleClient:
                 names[cmid] = m_name.group(1)
         return states, names
 
-    def set_activity_completion(self, cmid, completed=True):
-        """把一个活动勾成「已完成」。
+    def set_activity_completion(self, cmid, completed=True, allow_undo=False):
+        """把一个活动勾成「已完成」（或 allow_undo=True 时撤销一次本工具勾的）。
 
-        **只允许勾上**：`completed=False` 会直接抛错——取消别人的完成度不在本工具职责内，
-        代码层面堵死，任何 bug 都不可能把进度拉下来。
+        **默认只允许勾上**：`completed=False` 直接抛错——取消完成度不在日常流程里，
+        代码层面堵死，任何 bug 都不可能把进度拉下来。唯一例外是显式的
+        `mk completion undo`（allow_undo=True），只针对 last_run 里记下的那次勾选。
 
         成功 = 五个条件全中（缺一不可）：
           HTTP 200 · JSON 可解析 · 顶层无 error/exception · data.status 为真 · warnings 为空
         返回 (ok, detail)。
         """
-        if not completed:
-            raise ValueError("只允许 completed=True（本工具永不取消完成度）")
+        if not completed and not allow_undo:
+            raise ValueError("只允许 completed=True（取消完成度只能走 mk completion undo）")
         method = "core_completion_update_activity_completion_status_manually"
         sesskey = self.get_sesskey()
         if not sesskey:
@@ -683,7 +763,7 @@ class MoodleClient:
             resp = self.session.post(
                 f"{self.base_url}/lib/ajax/service.php?sesskey={sesskey}&info={method}",
                 data=json.dumps([{"index": 0, "methodname": method,
-                                  "args": {"cmid": int(cmid), "completed": True}}]),
+                                  "args": {"cmid": int(cmid), "completed": bool(completed)}}]),
                 headers={"Content-Type": "application/json"}, timeout=30)
         except Exception as e:
             return False, "请求失败：%s" % e
@@ -1383,9 +1463,11 @@ class MoodleClient:
         return targets, baselines, stats
 
     def scan_course(self, course_id, course_name, download=True, download_dir=None, by_type=None,
-                    course_code=""):
+                    course_code="", first_run_baseline=False):
         # 状态文件缺失 = 这门课所有文件都会被判成「新」→ 完成度批量误勾的高风险场景，先记下来
         state_existed = os.path.exists(self._state_path(course_id))
+        # 新接上的课首轮只建基线（不下载历史文件）：由调用方按 course.baseline_pending 传入
+        baseline_only = bool(download and first_run_baseline and not state_existed)
         prev_state = self._read_state(course_id)
         records = self._state_records(course_id, prev_state)
         prev_keys = {str(k) for k in (prev_state.get("resources") or {})}
@@ -1407,7 +1489,11 @@ class MoodleClient:
         mode = str(cs.get_path(self.cfg, "download.naming") or "default").strip().lower()
         template = str(cs.get_path(self.cfg, "download.name_template") or DEFAULT_NAME_TEMPLATE)
         code = course_code or derive_course_code(course_name)
-        if download:
+        if baseline_only:
+            # diff_new_files 已把基线状态写盘；这里不下载、不认领、不勾 Done，也不列成新文件
+            result["baseline_only"] = True
+            result["baseline_count"] = len(order)
+        elif download:
             do_adopt = bool(cs.get_path(self.cfg, "download.adopt_existing"))
             write_records = False
             for iid, info in order:
@@ -1576,7 +1662,7 @@ class MoodleClient:
         result["new_activities"] = {iid: info for iid, info in new_acts.items()
                                     if str(iid) not in crawled_links}
         assigns = acts.get("assignments", {})
-        if assigns:
+        if assigns and not result.get("baseline_only"):
             with ThreadPoolExecutor(max_workers=min(6, len(assigns))) as executor:
                 future_to_iid = {executor.submit(self.check_assignment_details,
                                                  info["url"], self._page_cache.get(info["url"])): iid

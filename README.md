@@ -14,8 +14,6 @@
 <p align="center">
   <img src="https://img.shields.io/badge/license-MIT-blue" alt="License" />
   <img src="https://img.shields.io/badge/python-3.11%2B-blue" alt="Python" />
-  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey" alt="Platform" />
-  <img src="https://img.shields.io/badge/privacy-100%25%20Local-success" alt="Privacy" />
 </p>
 
 ---
@@ -26,38 +24,44 @@
 每天上课前都要点开 Moodle，一个个课程查看是否有新课件要下载，还要手动勾选那个 Done 让进度条保持 100%，非常烦人。  
 所以开发了这个工具，**把重复动作省下来的时间留给自己**。
 
-#### 核心目标
-1. **一学期配置一次，一劳永逸**，减少 90% 手动开启 Moodle 找东西的次数
-2. **任何 Agent 框架都能用**，即使是豆包 (bushi)
-3. **满足个性化需求** → 比如课件自动下到专属文件夹、作业 DDL 提前倒计时提醒
+## 从 GitHub 安装
 
----
+需要 Git 和一台能访问学校 Moodle 的电脑。安装脚本查找 Python 3.11+，按需通过 uv 安装，并创建专属运行环境。
 
-## ⚡ 30 秒懒人专属：一句话装进你的 AI 助手
+**macOS / Linux**
 
-AI 时代，你手头至少有一个 ChatGPT，对于国内同学来说可能豆包桌面端更多。无需手动折腾命令行，只要它能跑命令就能用：
+```bash
+git clone https://github.com/ClarenceXMUM/Moodle-killer.git
+cd Moodle-killer
+./install.sh --cli-only
+```
 
-### 第 1 步：复制下面这句话发给你的 AI 助手
-> **「请帮我克隆 https://github.com/ClarenceXMUM/Moodle-killer 仓库，执行安装脚本，然后引导我配置 Moodle。」**
+**Windows PowerShell**
 
-### 第 2 步：告诉它你的学号和密码
-安装完毕后，AI 助手会问你的学号密码：
-- 输入你的 **学号和密码**（如果是其他大学，附带学校 Moodle 网址即可）。
-- **剩下的全部自动完成**：自动测试登录 ➔ 自动识别本学期所有在读课程 ➔ 在你的电脑自动建立 `Moodle/` 课件主目录 ➔ 开启每日定时提醒。
+```powershell
+git clone https://github.com/ClarenceXMUM/Moodle-killer.git
+cd Moodle-killer
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -CliOnly
+```
 
-🎉 **搞定！** 你的课件已经自动分类同步到 `Moodle/` 文件夹中，明天早上 8:30 会自动检查并提醒作业。
+重新打开终端后运行 `mk status`。应用安装在 `~/.moodle-killer/app/`，运行时可以移走克隆目录。保留克隆目录就能用 `mk update`，也可重新克隆后运行安装脚本。安装时省略 CLI-only 参数可额外安装助手技能。若终端找不到 `mk`，请使用安装输出里的完整路径。
 
-> **电脑上没装过 Python？没关系。** 安装脚本会自己找一个合格的解释器；
-> 实在找不到就自动装一个（不需要管理员权限），并且会为这个工具单独建一个干净的运行环境 ——
-> 以后你系统里的 Python 怎么变都不会影响它。
+## 登录、试跑、通知
+
+1. **在自己的终端登录。** 推荐使用 [Bitwarden 登录指引](moodle-killer/references/BITWARDEN.md)。也可以运行 `mk login --url https://你的学校站点`，在终端隐藏输入密码。首次登录只自动添加 Moodle 标记为在读的课。课程列表为空时用 `mk add` 选课。
+2. **运行 `mk test`。** 这次预览会检查访问和课程，不下载文件、不发送消息、不推进正式状态。需要排查时运行 `mk doctor`。正式首轮默认建立基线。要下载已有课件，请在首轮用 `mk fresh --backfill`。全新安装的自动勾 Done 默认关闭。
+3. **选择一个通知方式。** 想用 Moodle-killer 自带的通道时，运行 `mk channel local`、`mk channel test`，收到测试消息后可用 `mk schedule auto` 尝试系统定时，随后检查首次定时运行记录。也可以选择 Telegram、ntfy 或 Webhook。Bitwarden 的无人值守扫描需要已配置凭据的可信运行环境，见上面的登录指引。
+4. **使用外部 Agent 定时。** 将[通用提示词](moodle-killer/references/AGENT-PROMPTS.md)复制到 Codex、Claude Code、WorkBuddy、豆包工作或其他平台。让它先验证同一个环境能运行 `mk`、读取本机课程数据并送达测试消息，再用 `mk fresh --report-only` 获取最终通知。仅能聊天的平台也可以根据脱敏结果协助你配置和排障。
+
+Moodle-killer 对 XMUM 调校过。其他学校请用实际登录与试跑确认兼容性。强制 SSO、CAS 或 MFA 的站点属于需要单独验证的登录方式。Teams 文件可在 OneDrive 同步到本机后通过[本地来源指引](moodle-killer/references/TEAMS-SYNC.md)接入。遇到问题可复制[排障提示词](moodle-killer/references/AGENT-PROMPTS.md#2-排查故障--troubleshoot)。
 
 ---
 
 ## 🚀 三种用法，挑一个顺手的
 
-装完之后三种用法都能用，随时可以换。**没用过命令行的，直接用第一种。**
+终端命令和通用提示词都可用。桌面入口需要本机 Python 支持 Tkinter。
 
-### 用法一 ⭐ 打开界面点按钮（最推荐）
+### 用法一 · 桌面工具栏
 
 开个终端，敲一句：
 
@@ -73,7 +77,7 @@ mkgui
 
 ### 用法二 🤖 交给 AI 助手（聊天里说人话）
 
-安装脚本已经把技能装进你的 AI 助手了。之后在聊天框里直接说：
+复制[通用提示词](moodle-killer/references/AGENT-PROMPTS.md)，或者在能读到已安装技能的助手里说：
 
 | 你想做的事 | 就这么说 |
 |---|---|
@@ -106,7 +110,7 @@ mk doctor     # 出问题先跑这个，哪坏了它会直接说怎么修
 <details open>
 <summary><b>1. 我的账号密码安全吗？</b></summary>
 
-**绝对安全。** 一旦你下载了这个工具，它就是 100% 属于你的，所有凭据仅加密存放在你本地电脑的 `~/.moodle-killer/` 中，绝不会把数据传输到我这里，也不会被 Agent 挂到网上。
+使用 Bitwarden 时，Moodle 配置只保留条目引用。使用终端密码登录时，密码明文保存在用户目录下的 `config.yaml`，POSIX 系统设置 600 权限。调用外部通知通道会把摘要发送到选定的目的地。
 </details>
 
 <details open>
@@ -118,7 +122,7 @@ mk doctor     # 出问题先跑这个，哪坏了它会直接说怎么修
 <details open>
 <summary><b>3. 哪些学校可以用？</b></summary>
 
-原生支持标准用户名/密码登录的 Moodle 站点（默认针对厦门大学马来西亚分校 XMUM 优化）。其他大学只要使用 Moodle 系统，只需在配置时提供学校 Moodle 网址即可正常使用。*(暂不支持 CAS 统一身份认证跳转与强制二次验证 2FA)*
+标准 Moodle 表单登录可以试用。学校界面和认证方式有差异，请用 `mk login` 和 `mk test` 分别验证。
 </details>
 
 <details>
@@ -136,7 +140,7 @@ mk doctor     # 出问题先跑这个，哪坏了它会直接说怎么修
 <details>
 <summary><b>6. This tool doesn't have my first language?</b></summary>
 
-This tool is for XMUM students temporarily, but students whose universities use Moodle can also use it by changing the default page. Considering there are many users from non-English-speaking countries, I will try to add more languages. Please create an issue here if your mother tongue isn't supported yet.
+The setup guide is available in Chinese and English. Use the login and preview checks above when trying a different university.
 </details>
 
 ---
@@ -163,7 +167,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
 想用自己指定的解释器：`./install.sh --python /path/to/python3.12`（Windows 用 `-Python "C:\...\python.exe"`）。
-安装过程是**先建后切、失败可逆**的：中途出问题会自动回到安装前的状态，不会把你的正常使用搞坏。
+安装过程中会备份并校验应用、命令入口和已有定时任务的定义。
 
 ### 常用命令清单 (`mk`)
 
@@ -171,7 +175,8 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 |---|---|
 | `mkgui` | **打开桌面工具栏**（= `mk gui`，点按钮就能用） |
 | `mk` | 查看当前状态（课程、最近同步、下次排期） |
-| `mk quick-setup` | 极速全自动配置（只给账号密码，自动探查建 Moodle 目录） |
+| `mk login` | 在自己的终端确认 Moodle 登录，可选 Bitwarden |
+| `mk fresh --report-only` | 真跑一轮并输出 JSON 通知，交给外部任务投递 |
 | `mk rebind [新路径]` | Moodle 文件夹被移动后快速重新绑定 |
 | `mk setup` | 逐步引导式完整配置（随时可停） |
 | `mk fresh` | 立即完整重扫一次（真下载、真记录状态） |
@@ -187,7 +192,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 默认为 `auto`（本地系统弹窗）。亦可支持多平台消息触达：
 * **Telegram**：通过 Bot Token 与 Chat ID 接收推送。
-* **Webhook**：支持钉钉、企业微信、飞书或自建机器人通知。
+* **Webhook**：向接受 `{"text": "…"}` 格式的接口发送 JSON。
 * **ntfy**：免注册极简手机推送服务。
 * **本地通知**：macOS Notification / Windows Toast。
 

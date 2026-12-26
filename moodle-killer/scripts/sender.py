@@ -21,6 +21,7 @@ import os
 import smtplib
 import subprocess
 import sys
+import urllib.error
 import urllib.request
 from email.mime.text import MIMEText
 
@@ -101,8 +102,14 @@ def send_text(text, title=None, channel=None, cfg=None, dry_run=False):
 
     try:
         if channel in ("hermes", "whatsapp"):
-            # 由 Agent / cron 的 deliver 参数投递，脚本侧不重复发
-            return True, "%s：由 Agent 投递（脚本不直发）" % channel
+            # 由 Agent / cron 的 deliver 参数投递，脚本侧不直发。
+            # 但如果当前根本没有 Agent 在投递（系统定时任务 / launchd 直接跑），
+            # 绝不能谎报成功 —— 那会让用户以为发了，其实什么都没收到。
+            if (os.environ.get("MOODLE_KILLER_DELIVERED_BY_AGENT") or "").lower() in ("1", "true", "yes"):
+                return True, "%s：由 Agent 投递（脚本不直发）" % channel
+            return False, ("%s 通道需要 Agent 投递；这次是脚本自己跑（系统定时器 / 命令行），"
+                           "没有 Agent 在场 → 未发送。改用 telegram / ntfy / webhook / local，"
+                           "或确认定时任务由 Agent 平台触发" % channel)
 
         if channel == "telegram":
             tg = d.get("telegram") or {}
@@ -160,8 +167,36 @@ def send_text(text, title=None, channel=None, cfg=None, dry_run=False):
                               "local 已记录，但系统通知失败；请检查通知权限或桌面会话")
 
         return False, "未知通道：%s" % channel
-    except Exception as e:
-        return False, "发送失败(%s)：%s" % (channel, e)
+    except urllib.error.HTTPError as exc:
+        return False, "发送失败(%s)：HTTP %s" % (channel, exc.code)
+    except Exception as exc:
+        return False, "发送失败(%s)：%s" % (channel, type(exc).__name__)
+
+
+def send_alert(text, title=None, cfg=None):
+    """故障告警 / 恢复通知：必须走一条**真能直发**的通道。
+
+    和正常推送不同：正常推送可以交给 Agent 平台投递；但「没人值守时出故障」这件事
+    恰恰说明当时可能没有 Agent 在场，所以 Agent 专用通道（hermes/whatsapp）在这里
+    自动退回本机通知，保证告警不会因为通道选错而消失。
+    返回 (ok, detail)。
+    """
+    cfg = cfg or cs.load_config()
+    d = cs.get_path(cfg, "delivery") or {}
+    raw = str(d.get("channel") or "auto").strip().lower()
+    if raw == "auto":
+        ch, _why = detect_channel(cfg)
+    else:
+        ch = raw
+    if ch in ("hermes", "whatsapp", "auto", "none", ""):
+        ch = "local"
+    ok, detail = send_text(text, title=title, channel=ch, cfg=cfg)
+    if not ok and ch != "local":
+        ok2, detail2 = send_text(text, title=title, channel="local", cfg=cfg)
+        if ok2:
+            return True, "%s 失败（%s），已改走本机通知" % (detail, detail2)
+        detail = "%s；本机通知也失败（%s）" % (detail, detail2)
+    return ok, detail
 
 
 def main(argv):

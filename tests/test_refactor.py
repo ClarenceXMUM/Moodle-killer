@@ -128,7 +128,10 @@ class PipelineTests(IsolatedTest):
     def test_send_failure_is_visible_in_json_and_run_status(self):
         code, send, _, output, stderr = self.run_pipeline(["--json"], sent=False)
         self.assertEqual(code, 1)
-        send.assert_called_once()
+        # 第一次是正常推送（失败），第二次是故障告警（通道失败 → 仍走同一 send_text）
+        self.assertEqual(send.call_count, 2)
+        self.assertIn("扫描失败", send.call_args_list[1].args[0])
+        self.assertIn("❌", send.call_args_list[1].args[0])
         self.assertEqual(json.loads(output)["status"], "send_failed")
         self.assertIn("❌", stderr)
         self.assertEqual(json.loads((cs.out_dir() / "last_run.json").read_text())["status"], "send_failed")
@@ -137,7 +140,10 @@ class PipelineTests(IsolatedTest):
         code, send, _, _, stderr = self.run_pipeline(missing=["数学"])
         self.assertEqual(code, 2)
         self.assertIn("❌", stderr)
-        send.assert_not_called()
+        # 不再假装「无新内容」；只发一条故障告警（同因 72h 去重）
+        send.assert_called_once()
+        self.assertIn("扫描失败", send.call_args.args[0])
+        self.assertIn("数学", send.call_args.args[0])
 
     def test_per_file_warnings_are_delivered_not_swallowed(self):
         """逐文件小毛病（复制失败 / 目标位置被占）只警告：报告照发，退出码 0。"""
@@ -159,11 +165,14 @@ class PipelineTests(IsolatedTest):
         self.assertEqual(stderr, "")
 
     def test_structural_failure_still_suppresses_delivery(self):
-        """结构性失败（缺课 / 扫描失败）仍然是硬失败：不投递、退出码 2。"""
+        """结构性失败（缺课 / 扫描失败）仍然是硬失败：不发正常内容、退出码 2；
+        但会发一条独立的故障告警（没人值守时也得知道坏了）。"""
         code, send, _, _, stderr = self.run_pipeline(notes=["扫描失败 math: 登录页被改版"],
                                                     warnings=["复制失败 /src/a.pdf: 被锁"])
         self.assertEqual(code, 2)
-        send.assert_not_called()
+        send.assert_called_once()                      # 只有告警，没有正常推送
+        self.assertIn("扫描失败", send.call_args.args[0])
+        self.assertNotIn("复制失败", send.call_args.args[0])
         self.assertIn("❌", stderr)
 
     def test_channel_test_does_not_change_config(self):
@@ -183,8 +192,15 @@ class PipelineTests(IsolatedTest):
 
     def test_agent_channels_never_directly_send(self):
         with patch.object(sender, "_post_json") as post, patch.object(ps, "notify") as notify:
+            # 没有 Agent 在场（系统定时器 / 命令行）→ 不许谎报成功
             for channel in ("hermes", "whatsapp"):
-                self.assertTrue(sender.send_text("测试", channel=channel, cfg=self.cfg)[0])
+                ok, msg = sender.send_text("测试", channel=channel, cfg=self.cfg)
+                self.assertFalse(ok)
+                self.assertIn("没有 Agent 在场", msg)
+            # 只有 Agent 平台自己投递时才算数
+            with patch.dict(os.environ, {"MOODLE_KILLER_DELIVERED_BY_AGENT": "1"}):
+                for channel in ("hermes", "whatsapp"):
+                    self.assertTrue(sender.send_text("测试", channel=channel, cfg=self.cfg)[0])
             post.assert_not_called()
             notify.assert_not_called()
 
@@ -710,7 +726,7 @@ class EndToEndTests(IsolatedTest):
                 if self.path == "/login/index.php":
                     self.reply('<input name="logintoken" value="test-token">')
                 elif self.path == "/my/":
-                    self.reply("student logout")
+                    self.reply('student logout <meta name="sesskey" content="k"> "sesskey":"k"')
                 elif self.path.startswith("/course/"):
                     self.reply('<a href="/mod/folder/view.php?id=9"><span>讲义</span></a>')
                 elif self.path.startswith("/mod/folder/"):

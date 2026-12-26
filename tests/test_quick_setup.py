@@ -39,8 +39,8 @@ class TestQuickSetup(unittest.TestCase):
     def test_quick_setup_success(self, mock_login, mock_discover):
         mock_login.return_value = True
         mock_discover.return_value = [
-            {"id": 101, "name": "MAT201 Mathematical Analysis I", "shortname": "MA1"},
-            {"id": 102, "name": "MAT203 Statistics", "shortname": "Stat"},
+            {"id": 101, "name": "MAT201 Mathematical Analysis I", "shortname": "MA1", "timeline": "inprogress"},
+            {"id": 102, "name": "MAT203 Statistics", "shortname": "Stat", "timeline": "inprogress"},
         ]
 
         moodle_root = os.path.join(self.tmp, "MyMoodle")
@@ -57,7 +57,7 @@ class TestQuickSetup(unittest.TestCase):
         cfg = cs.load_config()
         self.assertEqual(cs.get_path(cfg, "moodle.user"), "testuser")
         self.assertEqual(cs.get_path(cfg, "download.root"), moodle_root)
-        self.assertEqual(cs.get_path(cfg, "delivery.schedule"), ["08:30"])
+        self.assertEqual(cs.get_path(cfg, "delivery.schedule"), ["08:30", "19:30"])
 
         # 验证课程写入
         courses = cs.load_courses()
