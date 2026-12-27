@@ -8,7 +8,7 @@
 > *Stop logging into Moodle every single day. Automatically sync courseware to your computer and push upcoming assignment deadlines to your phone.*
 
 <p align="center">
-  <img src="docs/social-preview.png" alt="Moodle-killer Preview" width="750" />
+  <img src="docs/moodle-killer-cover-v2.png" alt="Moodle-killer Preview" width="750" />
 </p>
 
 <p align="center">

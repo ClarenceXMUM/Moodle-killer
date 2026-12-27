@@ -8,7 +8,7 @@
 > *告别每天繁琐登录 Moodle。把课件自动同步到电脑，把作业 DDL 提前推送到手机。*
 
 <p align="center">
-  <img src="docs/social-preview.png" alt="Moodle-killer Preview" width="750" />
+  <img src="docs/moodle-killer-cover-v2.png" alt="Moodle-killer Preview" width="750" />
 </p>
 
 <p align="center">
