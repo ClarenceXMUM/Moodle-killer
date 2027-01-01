@@ -64,9 +64,11 @@ class VersionTests(Base):
 
     def test_gui_requirement_rejects_interpreter_without_tkinter(self):
         """3.14 那种「装是装了但没有界面库」的必须被挡住 —— 否则界面功能直接崩。"""
-        fake = self.root / "fakepy"
-        fake.write_text("#!/bin/sh\necho '{\"v\": \"3.14.5\", \"tk\": false}'\n", encoding="utf-8")
-        os.chmod(fake, 0o755)
+        result = Mock(returncode=0, stdout=json.dumps({"v": "3.14.5", "tk": False}))
+        runner = patch.object(bs.subprocess, "run", return_value=result)
+        runner.start()
+        self.addCleanup(runner.stop)
+        fake = sys.executable
         ok, ver, why = bs.probe(fake, need_gui=True)
         self.assertFalse(ok)
         self.assertIn("界面库", why)
@@ -74,9 +76,11 @@ class VersionTests(Base):
         self.assertTrue(ok2, "不要求界面时应当能用")
 
     def test_unverified_but_new_enough_is_accepted_with_a_note(self):
-        fake = self.root / "newpy"
-        fake.write_text("#!/bin/sh\necho '{\"v\": \"3.15.0\", \"tk\": true}'\n", encoding="utf-8")
-        os.chmod(fake, 0o755)
+        result = Mock(returncode=0, stdout=json.dumps({"v": "3.15.0", "tk": True}))
+        runner = patch.object(bs.subprocess, "run", return_value=result)
+        runner.start()
+        self.addCleanup(runner.stop)
+        fake = sys.executable
         ok, ver, _ = bs.probe(fake)
         self.assertTrue(ok)
         self.assertFalse(bs.is_verified(ver))
