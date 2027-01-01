@@ -879,7 +879,9 @@ def _folder_apply(cfg):
         try:
             # 源和目标的尾斜杠都要去掉：目标带尾斜杠会被当成「目录名 + /」报 ENOTDIR；
             # **源带尾斜杠时 os.rename 会跟随软链**，把软链指向的真实目录搬走、留下死链接（实测踩过）
-            src_clean, target_clean = src.rstrip(os.sep), target.rstrip(os.sep)
+            # Windows 配置也可用 / 结尾，否则临时目录会落在源目录内。
+            separators = os.sep + (os.altsep or "")
+            src_clean, target_clean = src.rstrip(separators), target.rstrip(separators)
             if row["state"] == "只改大小写":
                 # 同一个目录只差大小写：走两步，否则目标「已存在」会把自己绊住
                 tmp = "%s.mk-tmp-%s" % (src_clean, datetime.now().strftime("%H%M%S"))

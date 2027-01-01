@@ -80,7 +80,7 @@ class PipelineTests(IsolatedTest):
         code, send, _, _, _ = self.run_pipeline(items=items)
         self.assertEqual(code, 0)
         self.assertIn("另4条见 %s" % (cs.out_dir() / "all_signals.txt"), send.call_args.args[0])
-        self.assertEqual(len((cs.out_dir() / "all_signals.txt").read_text().splitlines()), 8)
+        self.assertEqual(len((cs.out_dir() / "all_signals.txt").read_text(encoding="utf-8").splitlines()), 8)
 
     def test_silent_and_urgent_empty_are_not_sent(self):
         for mode in ("silent", "urgent", "full"):
@@ -134,7 +134,7 @@ class PipelineTests(IsolatedTest):
         self.assertIn("❌", send.call_args_list[1].args[0])
         self.assertEqual(json.loads(output)["status"], "send_failed")
         self.assertIn("❌", stderr)
-        self.assertEqual(json.loads((cs.out_dir() / "last_run.json").read_text())["status"], "send_failed")
+        self.assertEqual(json.loads((cs.out_dir() / "last_run.json").read_text(encoding="utf-8"))["status"], "send_failed")
 
     def test_scan_failure_is_not_reported_as_no_updates(self):
         code, send, _, _, stderr = self.run_pipeline(missing=["数学"])
@@ -161,7 +161,7 @@ class PipelineTests(IsolatedTest):
         report = (cs.out_dir() / "verify_report.txt").read_text(encoding="utf-8")
         self.assertIn("⚠", report)
         self.assertNotIn("❌", report)          # mk verify --run 只看 ❌
-        self.assertEqual(json.loads((cs.out_dir() / "last_run.json").read_text())["status"], "ok")
+        self.assertEqual(json.loads((cs.out_dir() / "last_run.json").read_text(encoding="utf-8"))["status"], "ok")
         self.assertEqual(stderr, "")
 
     def test_structural_failure_still_suppresses_delivery(self):
@@ -216,7 +216,7 @@ class PipelineTests(IsolatedTest):
             ok, message = sender.send_text("测试", cfg=self.cfg)
         self.assertFalse(ok)
         self.assertIn("通知失败", message)
-        self.assertIn("测试", (cs.out_dir() / "sent.log").read_text())
+        self.assertIn("测试", (cs.out_dir() / "sent.log").read_text(encoding="utf-8"))
 
 
 def response(url, text="", content=None, content_type="text/html"):
@@ -487,7 +487,7 @@ class MoodleTests(IsolatedTest):
         acts = self.activities()
         new_files, _assigns, new_acts = self.client.diff_new_files(7, acts)
         self.assertEqual(new_acts, {})
-        state = json.loads((cs.state_dir() / "course_7.json").read_text())
+        state = json.loads((cs.state_dir() / "course_7.json").read_text(encoding="utf-8"))
         self.assertIn("activities", state)
         self.assertIn("10", state["activities"])          # 作业也进基线
         # 第二次带一个新增网页活动 → 只有它算「新」
@@ -670,7 +670,9 @@ class PlatformTests(IsolatedTest):
             self.assertEqual(hi.agent_base("hermes"), str(self.root / "hh" / "skills"))
         # 只有空白 = 视为未设置，走平台默认
         with patch.dict(os.environ, {"HERMES_HOME": "   "}):
-            self.assertTrue(hi.agent_base("hermes").endswith(os.path.join(".hermes", "skills")))
+            expected = (Path(os.environ["LOCALAPPDATA"]) / "hermes" / "skills"
+                        if os.name == "nt" else Path.home() / ".hermes" / "skills")
+            self.assertEqual(Path(hi.agent_base("hermes")), expected)
         # 不认识的名字 → 报错，绝不瞎猜一个目录
         with self.assertRaises(ValueError):
             hi.agent_base("这个助手不存在")
@@ -778,7 +780,7 @@ class EndToEndTests(IsolatedTest):
             files = list((self.root / "files").glob("*/notes.txt"))
             self.assertEqual(len(files), 1)
             self.assertEqual(files[0].parent.name, "Lecture Notes")
-            self.assertEqual(files[0].read_text(), "短小的课堂笔记")
+            self.assertEqual(files[0].read_text(encoding="utf-8"), "短小的课堂笔记")
             self.assertTrue(all(ok for ok, _ in verify.check_run()))
         finally:
             server.shutdown()
@@ -824,7 +826,7 @@ sys.exit(3)                            # 别的调用都不该发生
         calls = []
         log = self.root / "calls.jsonl"
         if log.exists():
-            calls = [json.loads(line) for line in log.read_text().splitlines()]
+            calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
         return result, calls
 
     def test_install_delegates_the_whole_job_to_mk_install(self):
@@ -949,10 +951,10 @@ class FreshRunTests(IsolatedTest):
         os.makedirs(out_dir, exist_ok=True)
         with patch.dict(os.environ, {"MOODLE_KILLER_SOURCE": "fresh"}):
             mp._write_last_run(out_dir, datetime(2026, 9, 29, 15, 0), "ok", [], "heartbeat", "无内容，未发送")
-        self.assertEqual(json.loads((out_dir / "last_run.json").read_text())["source"], "fresh")
+        self.assertEqual(json.loads((out_dir / "last_run.json").read_text(encoding="utf-8"))["source"], "fresh")
         with patch.dict(os.environ, {"MOODLE_KILLER_SOURCE": ""}):
             mp._write_last_run(out_dir, datetime(2026, 9, 30, 8, 30), "ok", [], "heartbeat", "已发送")
-        self.assertEqual(json.loads((out_dir / "last_run.json").read_text())["source"], "")
+        self.assertEqual(json.loads((out_dir / "last_run.json").read_text(encoding="utf-8"))["source"], "")
 
     def test_deleted_entry_points_are_gone(self):
         """同一个能力只留一个入口：删掉的旧入口必须真的进不去。"""
@@ -1005,7 +1007,7 @@ class SemesterTests(IsolatedTest):
         self.assertEqual(notes, [])
         course = list(cs.load_courses().values())[-1]
         self.assertEqual(course["id"], 99)
-        self.assertTrue(course["path"].rstrip("/").endswith("数学"), course["path"])
+        self.assertTrue(course["path"].rstrip(os.sep).endswith("数学"), course["path"])
         scanner.scan_course.assert_called_once()
         self.assertIn("已接上", mp.attach_summary_item(added[0]))
         self.assertIn("2 个文件", mp.attach_summary_item(added[0]))
@@ -1040,17 +1042,17 @@ class SemesterTests(IsolatedTest):
         scanner = self.fake_scanner(self.timeline(
             inprogress=[{"id": 99, "fullname": "高等数学（上）2027/01", "shortname": "GS"}]))
         added, _ = mp.attach_new_courses(scanner, self.cfg, cs.load_courses())
-        self.assertTrue(added[0]["path"].rstrip("/").endswith("高等数学"), added[0]["path"])
+        self.assertTrue(added[0]["path"].rstrip(os.sep).endswith("高等数学"), added[0]["path"])
 
     def test_unreadable_timeline_attaches_nothing(self):
         for timeline in ({}, Mock()):                     # 接口没给出结果 / 不是 dict
             with self.subTest(timeline=type(timeline).__name__):
-                before = cs.courses_path().read_text()
+                before = cs.courses_path().read_text(encoding="utf-8")
                 scanner = self.fake_scanner(timeline)
                 added, _ = mp.attach_new_courses(scanner, self.cfg, cs.load_courses())
                 self.assertEqual(added, [])
                 scanner.scan_course.assert_not_called()
-                self.assertEqual(cs.courses_path().read_text(), before)
+                self.assertEqual(cs.courses_path().read_text(encoding="utf-8"), before)
 
     def test_already_registered_course_is_not_reattached(self):
         scanner = self.fake_scanner(self.timeline(
@@ -1078,24 +1080,24 @@ class SemesterTests(IsolatedTest):
         return code, out.getvalue(), client
 
     def test_new_preview_changes_nothing(self):
-        before = cs.courses_path().read_text()
+        before = cs.courses_path().read_text(encoding="utf-8")
         code, out, client = self.run_new(["new"], self.timeline(
             inprogress=[{"id": 7, "fullname": "数学", "shortname": "MA"},
                         {"id": 99, "fullname": "新学期的课 2027/01", "shortname": "NEW"}]))
         self.assertEqual(code, 0)
         self.assertIn("将接上", out)
         self.assertIn("mk new --yes", out)
-        self.assertEqual(cs.courses_path().read_text(), before)
+        self.assertEqual(cs.courses_path().read_text(encoding="utf-8"), before)
         client.scan_course.assert_not_called()            # 预览绝不动手，更不下文件
 
     def test_new_refuses_when_semester_unknown(self):
         # 读不到学期分类时绝不能「把课全摘了」——这条是命令存在的底线
         for timeline in ({}, Mock()):
             with self.subTest(timeline=type(timeline).__name__):
-                before = cs.courses_path().read_text()
+                before = cs.courses_path().read_text(encoding="utf-8")
                 code, _out, _c = self.run_new(["new", "--yes"], timeline)
                 self.assertEqual(code, 2)
-                self.assertEqual(cs.courses_path().read_text(), before)
+                self.assertEqual(cs.courses_path().read_text(encoding="utf-8"), before)
 
     def test_new_yes_detaches_last_semester_and_attaches_this_one(self):
         cs.save_courses({"old": {"id": 5, "name": "上学期的高数", "path": str(self.root / "老课")},
@@ -1178,7 +1180,7 @@ class FolderNameTests(IsolatedTest):
 
     def test_folder_preview_does_not_touch_anything(self):
         self.make_folders()
-        before = cs.courses_path().read_text()
+        before = cs.courses_path().read_text(encoding="utf-8")
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.assertEqual(mk.main(["folder"]), 0)
@@ -1186,7 +1188,7 @@ class FolderNameTests(IsolatedTest):
         self.assertIn("MAT203 Statistics", text)
         self.assertIn("{code}", text)                     # 字段说明也在
         self.assertTrue((self.root / "Statistics").is_dir())
-        self.assertEqual(cs.courses_path().read_text(), before)
+        self.assertEqual(cs.courses_path().read_text(encoding="utf-8"), before)
 
     def test_folder_apply_renames_and_updates_config(self):
         self.make_folders()
@@ -1197,7 +1199,7 @@ class FolderNameTests(IsolatedTest):
         self.assertFalse((self.root / "Statistics").exists())
         self.assertTrue((self.root / "MAT301 Partial Differential Equations").is_dir())
         paths = [v["path"] for v in cs.load_courses().values()]
-        self.assertIn(str(self.root / "MAT203 Statistics") + "/", paths)
+        self.assertIn(str(self.root / "MAT203 Statistics") + os.sep, paths)
         backup = list((cs.home() / "backups").glob("*_folder-rename/courses.json"))
         self.assertTrue(backup, "改名必须先备份配置")
 
@@ -1235,7 +1237,7 @@ class FolderNameTests(IsolatedTest):
         self.assertTrue((self.root / "MPU1022 Integrity & Anti-Corruption" / "a.pdf").exists())
         self.assertFalse((self.root / "MPU3322 Integrity & Anti-Corruption").exists())
         self.assertEqual(list(cs.load_courses().values())[0]["path"],
-                         str(self.root / "MPU1022 Integrity & Anti-Corruption") + "/")
+                         str(self.root / "MPU1022 Integrity & Anti-Corruption") + os.sep)
 
     def test_disk_already_matches_template_only_needs_config_fixed(self):
         (self.root / "MAT203 Statistics").mkdir()
@@ -1249,7 +1251,7 @@ class FolderNameTests(IsolatedTest):
         self.assertIn("修好配置", out.getvalue())
         self.assertTrue((self.root / "MAT203 Statistics").is_dir())          # 没有多余改名
         self.assertEqual(list(cs.load_courses().values())[0]["path"],
-                         str(self.root / "MAT203 Statistics") + "/")
+                         str(self.root / "MAT203 Statistics") + os.sep)
 
     def test_stored_code_wins_when_the_name_carries_several_codes(self):
         """课名里挂着两个代号时（MPU1022/MPU3322，按入学批次分），以课程配置指定的为准。"""
@@ -1299,7 +1301,7 @@ class FolderNameTests(IsolatedTest):
         self.cfg["download"]["folder_template"] = "{code} {name}"
         cs.save_config(self.cfg)
         out = io.StringIO()
-        with patch.dict(os.environ, {"HOME": str(home)}), contextlib.redirect_stdout(out):
+        with patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home)}), contextlib.redirect_stdout(out):
             self.assertEqual(mk.main(["folder", "--apply"]), 0)
         self.assertNotIn("失效", out.getvalue())
         self.assertIn("对得上", out.getvalue())
